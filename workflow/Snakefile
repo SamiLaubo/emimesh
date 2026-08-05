@@ -20,7 +20,7 @@ processed_data_path = temp(processed_dir + "processed.vti") if cleanup else proc
 csgtree = surf_dir + "csgtree.json"
 cellsizeplot = processed_dir + "cellsizes.png"
 imagestatistic = processed_dir + "imagestatistic.yml"
-cell_type_mapping = processed_dir + "cell_type_mapping.yml"
+cell_type_mapping = mesh_dir + "cell_type_mapping.yml"
 
 mesh_path = mesh_dir + "mesh.xdmf"
 meshstatistic = mesh_dir + "meshstatistic.yml"
@@ -166,7 +166,8 @@ rule generateAnalysisPlot:
 
 rule labelMesh:
     input:
-        imagestatistic_path=imagestatistic
+        imagestatistic_path=imagestatistic,
+        csgtree_path=csgtree,
     output:
         cell_type_mapping=cell_type_mapping
     conda:
@@ -175,6 +176,7 @@ rule labelMesh:
         """
         emi-label-meshes \
         --imagestatistic_path {input.imagestatistic_path} \
+        --csgtree_path {input.csgtree_path} \
         --output_path {output.cell_type_mapping}
         """
 

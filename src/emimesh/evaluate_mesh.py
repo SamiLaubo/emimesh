@@ -4,7 +4,8 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 
 lstr = "label"
-ecs_id = 1
+# ecs_id = 1
+ecs_id = 0
 
 
 def compute_local_width(mesh, ecs_id, cell_ids):

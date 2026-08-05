@@ -21,7 +21,10 @@ def main():
     args = parser.parse_args()
     mesh = pv.read_meshio(args.infile)
     cell_ids = list(np.unique(mesh[lstr]))
-    cell_ids.remove(ecs_id)
+    try:
+        cell_ids.remove(ecs_id)
+    except ValueError:
+        print(f"Warning: ecs_id {ecs_id} not found in mesh labels. ids found: {cell_ids}")
     #ecs_width, ecs_cell_volume = compute_local_width(mesh, ecs_id, cell_ids=cell_ids)
     cell_volume, cell_surface = compute_surface_volume(mesh, cell_ids)
     ecs_volume, ecs_surface = compute_surface_volume(mesh, [ecs_id])
