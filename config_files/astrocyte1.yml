@@ -10,5 +10,5 @@ processing:
     - "ncells ncells=1 keep_cell_labels='[864691136194301772]'"
     - "smooth iterations=1 radius=2"
     - "erode radius=1"
-  meshing:
+meshing:
   envelopsize : [8]

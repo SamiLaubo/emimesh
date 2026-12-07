@@ -1,10 +1,6 @@
 import argparse
 from pathlib import Path
-
-from fastremap import fastremap
-from emimesh.utils import np2pv, remap_cloudvolume
-from pathlib import Path
-import argparse
+from imagemesh.image import np2pv
 from emimesh.download_data import download_webknossos, download_cloudvolume
 from emimesh.cave_query import get_cell_info
 
@@ -22,6 +18,13 @@ def main():
         help="point position in x-y-z integer pixel position \
               (can be copied from neuroglancer)",
         type=str,
+    )
+    parser.add_argument(
+        "--position_resolution",
+        help="voxel size (nm) of --position as x-y-z, i.e. neuroglancer's dimensions \
+              (default: MICrONS explorer, 4-4-40; FlyEM male CNS: 8-8-8)",
+        type=str,
+        default="4-4-40",
     )
     parser.add_argument(
         "--size",
@@ -77,6 +80,8 @@ def main():
 
     args = parser.parse_args()
 
+    position_resolution = [float(r) for r in args.position_resolution.split("-")]
+
     if args.cell_type is not None:
         # Check if cloudvolume is available
         try:
@@ -98,7 +103,14 @@ def main():
             output=args.output,
         )
 
-        img, res = download_cloudvolume(args.cloudpath, args.mip, None, None, cell_id_bbox_surrounding=(cell_id, bbox, args.cell_keep_surrounding.lower() == "true"))
+        img, res = download_cloudvolume(
+            args.cloudpath,
+            args.mip,
+            None,
+            None,
+            position_resolution=position_resolution,
+            cell_id_bbox_surrounding=(cell_id, bbox, args.cell_keep_surrounding.lower() == "true"),
+        )
 
     else:
         position = args.position.split("-")
@@ -108,10 +120,13 @@ def main():
             size = [int(s) for s in args.size.split("-")]
 
         try:
-            img,res = download_cloudvolume(args.cloudpath, args.mip, position, size)
+            img,res = download_cloudvolume(
+                args.cloudpath, args.mip, position, size, position_resolution=position_resolution
+            )
         except:
             img,res = download_webknossos(args.cloudpath, args.mip, position, size)
-        
+
+
     print(res)
 
     data = np2pv(img, res)

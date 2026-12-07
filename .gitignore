@@ -1,11 +1,20 @@
 config_files/**
+CLAUDE.md
 
 *.png
+!images/*.png
 __*
 results
 results/
 logs/
-
+build
+.cache
+*.npy
+*.h5
+*.log
+*.vtk
+*.xdmf
+*.vti
 *.egg-info
 
 fTetWild
@@ -18,3 +27,8 @@ zipped_surf
 # Local project
 config_files/single_neuron_processing/
 config_files/neurons/
+
+# pixi environments
+.pixi/*
+!.pixi/config.toml
+pixi.lock

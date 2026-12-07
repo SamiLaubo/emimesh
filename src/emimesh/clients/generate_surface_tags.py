@@ -1,51 +1,45 @@
-
-from fenics import MeshFunction, facets, cells, Mesh, XDMFFile
 import argparse
+
 import numpy as np
+from imagemesh.facets import (
+    _build_facet_polydata,
+    _raw_faces,
+    mark_boundary_facets,
+    mark_interface_facets,
+)
+from imagemesh.io import read_mesh, save_mesh
+
+from emimesh.evaluate_mesh import lstr
+
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--infile",
-        help="input mesh",
-        type=str,
+    parser = argparse.ArgumentParser(
+        description="Tag the cell membranes and the outer boundary of a labelled tet mesh."
     )
-    parser.add_argument(
-        "--output",
-        help="output filename",
-        type=str,
-    )
+    parser.add_argument("--infile", help="input mesh with cell data 'label'", type=str)
+    parser.add_argument("--output", help="output facet mesh, e.g. facets.xdmf", type=str)
 
     args = parser.parse_args()
-    mesh = Mesh()
-    with XDMFFile(args.infile) as mf:
-        mf.read(mesh)
-        sm = MeshFunction("size_t", mesh, 3, 0)
-        mf.read(sm, "label")
-    max_label = sm.array().max()
+    mesh = read_mesh(args.infile)
+    max_label = int(np.max(mesh[lstr]))
     outer_offset = int(10 ** np.ceil(np.log10(max_label)))
-    bm = mark_interfaces(mesh, sm, outer_offset)
-
-    with XDMFFile(args.output) as outfile:
-        outfile.write(bm)
+    save_mesh(mark_interfaces(mesh, outer_offset), args.output)
 
 
-def mark_interfaces(mesh, subdomains, outer_offset):
-    bm = MeshFunction("size_t", mesh, 2, 0)
-    bm.rename("boundaries", "")
-    for f in facets(mesh):
-        domains = []
-        for c in cells(f):
-            domains.append(subdomains[c])
-        domains = list(set(domains))
-        domains.sort()
-        if f.exterior():
-            bm[f] = domains[0] + outer_offset
-            continue
-        if len(domains) < 2:
-            continue
-        bm[f] = domains[1]
-    return bm
+def mark_interfaces(mesh, outer_offset, label_array=lstr):
+    """
+    Facet mesh (sharing the points of mesh) with cell data 'boundaries': the
+    interface between two labels is tagged with the larger label, an outer
+    boundary facet with the label of its tet + outer_offset. Quadratic tets
+    give quadratic (6-node) facets.
+    """
+    interfaces = mark_interface_facets(mesh, label_array=label_array)
+    boundaries = mark_boundary_facets(mesh, label_array=label_array)
+    faces = np.vstack([_raw_faces(interfaces), _raw_faces(boundaries)])
+    tags = np.concatenate(
+        [interfaces["region_b"], np.asarray(boundaries["boundary"]) + outer_offset]
+    )
+    return _build_facet_polydata(mesh, faces, {"boundaries": tags})
 
 
 if __name__ == "__main__":

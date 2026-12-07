@@ -1,72 +1,95 @@
 import argparse
 from pathlib import Path
+
 import pyvista as pv
 
-from emimesh.extract_surfaces import extract_surface, clip_closed_box, extract_cell_meshes,create_balanced_csg_tree
-import numpy as np
-import json
-import fastremap
-from emimesh.utils import get_bounding_box
-import argparse
+from emimesh.extract_surfaces import extract_surface
+
+
+def _float_or_none(v):
+    return None if str(v).lower() == "none" else float(v)
+
+
+def _int_or_none(v):
+    return None if str(v).lower() == "none" else int(v)
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(
+        description="Extract the smoothed multi-label surface (surface nets) of a label image."
+    )
+    parser.add_argument("--infile", help="path to the processed image data", type=str)
+    parser.add_argument("--output", help="output surface, e.g. surf_smooth.vtk", type=str)
     parser.add_argument(
-        "--infile",
-        help="path to image data",
-        type=str,
+        "--smoothing_scale",
+        help="maximal displacement of the surface points during smoothing, in voxels",
+        type=float,
+        default=1.2,
     )
     parser.add_argument(
-        "--outdir", help="directory for output", type=str, default="output"
+        "--smoothing_iterations",
+        help="number of smoothing iterations (default: 16 for laplace; fair: 100, or as "
+        "many as influence_radius allows)",
+        type=int,
+        default=None,
     )
     parser.add_argument(
-        "--ncpus", help="number oc cores, default 1", type=int, default=1
+        "--method",
+        help="laplace: constrained Laplacian smoothing (VTK); "
+        "fair: volume-preserving fairing bounded by the voxel surface",
+        choices=["laplace", "fair"],
+        default="laplace",
+    )
+    parser.add_argument(
+        "--influence_radius",
+        help="fair: range of influence in voxels: no point depends on a voxel further away "
+        "('none': no limit)",
+        type=_int_or_none,
+        default=None,
+    )
+    parser.add_argument("--alpha", help="fair: smoothness weight", type=float, default=30.0)
+    parser.add_argument(
+        "--dead_zone",
+        help="fair: free normal motion around the start, in voxels ('none': no anchor)",
+        type=_float_or_none,
+        default=0.5,
+    )
+    parser.add_argument(
+        "--max_distance",
+        help="fair: maximal distance from the voxel surface, in voxels ('none': no limit)",
+        type=_float_or_none,
+        default=1.0,
+    )
+    parser.add_argument(
+        "--volume",
+        help="fair: keep the volume of every label",
+        type=lambda v: str(v).lower() in ("1", "true", "yes"),
+        default=True,
     )
     args = parser.parse_args()
-    outdir = Path(args.outdir)
+
     print(f"reading file: {args.infile}")
-    img_grid = pv.read(args.infile)
-    dims = img_grid.dimensions
-    resolution = img_grid.spacing
-    img = img_grid["data"].reshape(dims - np.array([1, 1, 1]), order="F")
-    cell_labels, cell_counts = fastremap.unique(img, return_counts=True)
-    cell_labels = list(cell_labels[np.argsort(cell_counts)])
-    cell_labels.remove(0)
-
-    outerbox = get_bounding_box(img_grid, resolution[0]*5 + img_grid.length*0.002)
-
-    if "roimask" in img_grid.array_names:
-        roimask = img_grid["roimask"].reshape(dims - np.array([1, 1, 1]), 
-                                              order="F")
-        roipadded = np.pad(roimask, 1)
-        grid = pv.ImageData(dimensions=roipadded.shape, spacing=resolution,
-                            origin=(0, 0, 0))
-        roisurf = extract_surface(roipadded, grid, mesh_reduction_factor=10,
-                                  taubin_smooth_iter=5)
-        
-        clip_closed_box(roisurf, outerbox)
-    else:
-        roisurf = outerbox
-    roi_file = outdir / "roi.ply"
-
-    surfs = extract_cell_meshes(
-        img,
-        cell_labels[::-1],
-        resolution,
-        mesh_reduction_factor=10,
-        taubin_smooth_iter=5,
-        write_dir=outdir,
-        ncpus=args.ncpus
+    imggrid = pv.read(args.infile)
+    kwargs = {}
+    if args.method == "fair":
+        kwargs = dict(
+            method="fair",
+            influence_radius=args.influence_radius,
+            alpha=args.alpha,
+            dead_zone=args.dead_zone,
+            max_distance=args.max_distance,
+            volume=args.volume,
+        )
+    surf = extract_surface(
+        imggrid,
+        smoothing_scale=args.smoothing_scale,
+        iterations=args.smoothing_iterations,
+        **kwargs,
     )
+    print(f"surface: {surf.n_points} points, {surf.n_cells} faces")
+    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+    surf.save(args.output)
 
-    mesh_files = [outdir / f"{cid}.ply" for cid in surfs if cid]
-    roisurf.save(roi_file)
-    csg_tree = create_balanced_csg_tree([str(f) for f in mesh_files])
-    csg_tree = create_balanced_csg_tree([str(roi_file), csg_tree])
-    csg_tree = {"operation":"intersection","right":csg_tree, "left":str(roi_file)}
-    with open(outdir / "csgtree.json", "w") as outfile:
-        outfile.write(json.dumps(csg_tree))
 
 if __name__ == "__main__":
     main()

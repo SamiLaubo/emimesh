@@ -6,9 +6,10 @@ dependencies:
   - pyvista
   - scikit-image
   - meshio
-  - dask-image
+  - h5py
   - seaborn
-  - pyacvd
+  - numba
+  - scipy
   - pip
   - pip:
       - pytetwild
@@ -20,4 +21,5 @@ dependencies:
       - nbmorph
       - caveclient
       - pcg_skel
+      - imagemesh @ git+https://github.com/MariusCausemann/imagemesh
       - -e ../..

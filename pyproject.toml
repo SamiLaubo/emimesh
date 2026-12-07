@@ -7,15 +7,21 @@ dependencies = [
     "pyvista",
     "scikit-image",
     "meshio",
-    "dask-image",
+    "h5py",
+    "pyyaml",
     "seaborn",
-    "pyacvd",
     "pytetwild",
     "fastremap",
     "cloud-volume",
     "connected-components-3d",
     "cmocean",
-    "nbmorph",
+    "nbmorph>=0.3.2",
+    "networkx",
+    "highspy",
+    "numba",
+    "scipy",
+    "vtk>=9.6.0",
+    "imagemesh @ git+https://github.com/MariusCausemann/imagemesh",
     "caveclient",
 ]
 name = "EMIMesh"
@@ -34,10 +40,12 @@ emi-extract-surfaces = "emimesh.clients.extract_surfaces:main"
 emi-plot-analysis = "emimesh.clients.analysis_plot:main"
 emi-process-image-data = "emimesh.clients.process_image_data:main"
 emi-generate-screenshot = "emimesh.clients.generate_screenshot:main"
+emi-adjust-ecs-share = "emimesh.clients.adjust_ecs_share:main"
+emi-generate-surface-tags = "emimesh.clients.generate_surface_tags:main"
 emi-label-meshes = "emimesh.clients.post_process_labeling:main"
 
 [project.optional-dependencies]
-test = []
+test = ["pytest", "libigl"]
 dev = ["pdbpp", "ipython", "mypy", "ruff"]
 webknossos = ["webknossos"]
 docs = [
@@ -90,3 +98,27 @@ section-order = [
 
 [tool.ruff.lint.isort.sections]
 "mpi" = ["mpi4py", "petsc4py"]
+
+[tool.pixi.workspace]
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[tool.pixi.pypi-dependencies]
+EMIMesh = { path = ".", editable = true }
+imagemesh = { path = "../imagemesh", editable = true }
+
+[tool.pixi.pypi-options.dependency-overrides]
+imagemesh = { path = "../imagemesh", editable = true }
+
+[tool.pixi.environments]
+default = { solve-group = "default" }
+all = { features = ["all"], solve-group = "default" }
+dev = { features = ["dev"], solve-group = "default" }
+docs = { features = ["docs"], solve-group = "default" }
+test = { features = ["test"], solve-group = "default" }
+webknossos = { features = ["webknossos"], solve-group = "default" }
+
+[tool.pixi.tasks]
+
+[tool.pixi.feature.test.dependencies]
+igl = ">=2.6.3,<3"

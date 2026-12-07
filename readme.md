@@ -3,32 +3,29 @@
 
 <img src='images/grand_challenge_mesh2.png' width='400'>
 
-This repo provides a pipeline to generate high quality tetrahedral meshes of brain tissue on the cellular scale suitable for numerical simulations.
-
-## Features:
-
-- generates high quality meshes of dense reconstructions of the neuropil
-- both extracellular and intracellular space included
-- automated pipeline from segmentation to mesh
-- image processing steps included, to account for e.g. missing ECS from chemically fixated tissue
+EMI-Mesh generates tetrahedral meshes of brain tissue at the cellular scale, including the extracellular space (ECS), from segmented electron microscopy data. The meshes are suitable for numerical simulations.
 
 ## Getting started
 
-First, install snakemake (using conda):
+Install snakemake (using conda):
 
-`conda create -c conda-forge -c bioconda -n snakemake snakemake snakemake-storage-plugin-http snakemake-executor-plugin-cluster-generic`
+```
+conda create -c conda-forge -c bioconda -n snakemake snakemake snakemake-storage-plugin-http snakemake-executor-plugin-cluster-generic
+conda activate snakemake
+```
 
-and activate it:
-`conda activate snakemake`
+Then run the pipeline on an example configuration:
 
-Then, run snakemake on an example configuration file, with e.g.
+```
+snakemake --configfile config_files/cortical_mm3.yml --use-conda --cores 8
+```
 
-`snakemake --configfile configfiles/cortical_mm3.yml --use-conda --cores 8`
+### CAVEclient authentication
 
-If using caveclient (to get one neuron etc.) set up a authentication token ([docs](https://www.caveconnecto.me/CAVEclient/tutorials/authentication/)):  
+If using caveclient (to get one neuron etc.) set up a authentication token ([docs](https://www.caveconnecto.me/CAVEclient/tutorials/authentication/)):
 1. Activate conda env
 2. pip install caveclient
-3. run python  
+3. run python
 ```python
 from caveclient import CAVEclient
 client = CAVEclient()
@@ -42,138 +39,156 @@ auth.save_token(token=new_token)
 print(f"My token is now: {auth.token}")
 ```
 
+## Pipeline
 
-## Intended Workflow
-Emimesh works with `.yaml` configuration files (see `config_files/` for examples). In one file, you specify:
+<img src='images/pipeline_overview.png' width='800'>
 
-- the base dataset, position and size, using [webknossos](https://home.webknossos.org/publications) or [neuroglancer](https://github.com/google/neuroglancer/) (example: cortical MM^3 dataset at position [225182-107314-22000](https://ngl.microns-explorer.org/#!%7B%22dimensions%22:%7B%22x%22:%5B4e-9%2C%22m%22%5D%2C%22y%22:%5B4e-9%2C%22m%22%5D%2C%22z%22:%5B4e-8%2C%22m%22%5D%7D%2C%22position%22:%5B225182.5%2C107314.5%2C22000.5%5D%2C%22crossSectionScale%22:11.406101410482504%2C%22projectionOrientation%22:%5B0.1528419554233551%2C0.49656152725219727%2C0.39075320959091187%2C0.7598538994789124%5D%2C%22projectionScale%22:40961.499900183306%2C%22layers%22:%5B%7B%22type%22:%22image%22%2C%22source%22:%7B%22url%22:%22precomputed://https://bossdb-open-data.s3.amazonaws.com/iarpa_microns/minnie/minnie65/em%22%2C%22subsources%22:%7B%22default%22:true%7D%2C%22enableDefaultSubsources%22:false%7D%2C%22tab%22:%22source%22%2C%22annotationColor%22:%22#7d7d7d%22%2C%22shaderControls%22:%7B%22normalized%22:%7B%22range%22:%5B86%2C172%5D%7D%7D%2C%22name%22:%22img%22%7D%2C%7B%22type%22:%22segmentation%22%2C%22source%22:%7B%22url%22:%22precomputed://gs://iarpa_microns/minnie/minnie65/seg%22%2C%22subsources%22:%7B%22default%22:true%2C%22mesh%22:true%7D%2C%22enableDefaultSubsources%22:false%7D%2C%22tab%22:%22segments%22%2C%22annotationColor%22:%22#949494%22%2C%22selectedAlpha%22:0.3%2C%22segments%22:%5B%22864691134947427836%22%2C%22864691135337771494%22%2C%22864691135393949941%22%2C%22864691135462270365%22%2C%22864691135474669888%22%2C%22864691135617729935%22%2C%22864691135718476593%22%2C%22864691136024102713%22%2C%22864691136390364287%22%2C%22864691136436690846%22%5D%2C%22segmentQuery%22:%22864691136194301772%2C%20864691136814938734%22%2C%22colorSeed%22:3728349837%2C%22name%22:%22seg%22%7D%5D%2C%22showAxisLines%22:false%2C%22showSlices%22:false%2C%22selectedLayer%22:%7B%22visible%22:true%2C%22layer%22:%22seg%22%7D%2C%22layout%22:%7B%22type%22:%224panel%22%2C%22orthographicProjection%22:true%7D%2C%22selection%22:%7B%22layers%22:%7B%22seg%22:%7B%22annotationId%22:%22data-bounds%22%2C%22annotationSource%22:0%2C%22annotationSubsource%22:%22bounds%22%7D%7D%7D%7D))
-- segmentation processing steps and meshing parameters
+- **A. Data download** of the segmentation (cloud-volume or webknossos). Take a look at the [microns explorer gallery](https://www.microns-explorer.org/gallery-mm3), and copy cloudpath and position from the interactive neuroglancer view.
+- **B. Image processing:** resampling and a sequence of morphological [operations](#image-processing-operations) on the labels. These set the rough ECS share, separate the cells and repair topology.
+- **C. Surface extraction:** one multi-label surface of all cells and the ECS, made with surface nets and smoothed (Laplacian smoothing or [fairing](#surface-smoothing)). Optionally, the [ECS share](#ecs-share) is fine-tuned on the surface.
+- **D. Tetrahedral mesh:** the surface is simplified and tetrahedralized with [fTetWild](https://github.com/wildmeshing/fTetWild). Optionally, the mesh is [curved](#curved-meshes).
 
-Then, emimesh will do the following steps for you:
-- download segmented image data
-- preprocess the image for meshing
-- extract the surfaces of each cell
-- generate a volumetric mesh of the extracted surfaces mesh and the extracellular space in between the cells with [fTetWild](https://github.com/wildmeshing/fTetWild)
+## Configuration
 
-A simple configuration file could look like this:
+A configuration file has the sections `raw`, `processing`, `surface` (optional) and `meshing`. For example:
+
 ```yaml
-name : cortical_mm3 # will only be used for naming the output folder
+name : cortical_mm3            # name of the output folder
 raw:
-  cloudpath : "precomputed://gs://iarpa_microns/minnie/minnie65/seg" # cloud volume datapath
-  mip : 2 # resolution level (usually 0 corresponds to finest, and higher mips provides upsampled data)
-  position : "225182-107314-22000" # center of the dataset
-  size : 5000  # side length of the dataset (in physical dimension, usually nm)
+  cloudpath : "precomputed://gs://iarpa_microns/minnie/minnie65/seg"
+  mip : 2                      # resolution level (0 = finest)
+  position : "225182-107314-22000"   # center, in neuroglancer voxels
+  position_resolution : "4-4-40"     # their size in nm (default: MICrONS explorer)
+  size : 5000                  # side length in nm, or "x-y-z"
 processing:
-  dx : 20        # isotropic voxels size for resampling before processing
-  operation : 
-    - "smooth iterations=1 radius=1" # smooth the segmentation before meshing
+  dx : 20                      # isotropic voxel size (nm) for resampling
+  operation :
+    - "smooth iterations=1 radius=1"
+    - "erode radius=1"
 meshing:
-  envelopsize : [18] # maximum deviation of the tetrahdral mesh interfaces from the input surfaces (in physical dimension, usually nm).
+  envelopsize : 18             # max. deviation of the mesh from the surface (nm)
 ```
 
-## Configuration Reference
+| Section | Option | Description |
+| :--- | :--- | :--- |
+| `processing` | **`ncells`** | Keep only the `N` largest cells. |
+| `surface` | **`method`** | `laplace` (default) or `fair`; see [below](#surface-smoothing). |
+| | **`smoothing_scale`** | `laplace`: maximal displacement of the surface points, in voxels (default: 1.2). |
+| | **`smoothing_iterations`** | Number of smoothing iterations (default: 16 for `laplace`; 100 for `fair`, or as many as `influence_radius` allows). |
+| | **`influence_radius`** | `fair`: range of influence in voxels: no surface point depends on a voxel further away (default: no limit); see [below](#surface-smoothing). |
+| | **`max_distance`** | `fair`: maximal distance from the voxel surface, in voxels (default: 1). |
+| | **`dead_zone`** | `fair`: free motion along the normal, in voxels (default: 0.5). |
+| | **`alpha`** | `fair`: smoothness weight (default: 30). |
+| | **`volume`** | `fair`: keep the volume of every cell (default: `true`). |
+| | **`ecs_share`** | Target ECS volume share (0–1); see [below](#ecs-share). |
+| | **`ecs_min_width`** | Minimal thickness of cells and ECS gaps (nm) during the ECS adjustment (default: 10). |
+| `meshing` | **`stopquality`** | fTetWild quality score (default: 10). Higher values stop earlier, giving lower quality. |
+| | **`simplify_eps`** | Maximal deviation of the simplified surface (nm, default: 0.5 voxels). `0` disables simplification. |
+| | **`edge_length_fac`** | fTetWild target edge length, relative to the bounding box diagonal (default: 0.05). |
+| | **`curved`** | `true` for [curved](#curved-meshes) 10-node tetrahedra (default: `false`). |
 
-The configuration file is divided into `raw`, `processing`, and `meshing`.
+## Image processing operations
 
-### Raw Data (`raw`)
-Controls data download and extent.
-
-| Option | Description |
-| :--- | :--- |
-| **`cloudpath`** | URI to the data source. Supports `precomputed://` (cloud-volume) or webknossos URLs. |
-| **`position`** | Center coordinates of the volume in `x-y-z` format (integer pixels). |
-| **`mip`** | Resolution level. `0` is the highest resolution. Higher integers indicate downsampled versions. |
-| **`size`** | Dimensions of the volume to download in physical units (nm). Can be a single integer `[5000]` for a cube, or `"dx-dy-dz"` for a bounding box (where `dx`,`dy` and `dz` are integer values). |
-
-### Processing Settings (`processing`)
-Controls general resampling and filtering.
-
-| Option | Description |
-| :--- | :--- |
-| **`dx`** | Target isotropic resolution (nm). The downloaded data will be resampled to this resolution before operations are applied. |
-| **`ncells`** | (Optional) Integer. If specified, only the largest `N` cells by volume are kept in the final mesh. |
-
-### Meshing Settings (`meshing`)
-Controls the `fTetWild` meshing engine.
-
-| Option | Description |
-| :--- | :--- |
-| **`envelopsize`** | The "envelope" size (epsilon) for fTetWild, in nm. This defines how much the final tetrahedral mesh surface is allowed to deviate from the input surface. Larger values allow for coarser meshes with fewer elements. |
-| **`stopquality`** | (Optional) fTetWild quality score (default: 10). Controls the trade-off between mesh quality and fidelity. Higher values stop optimization earlier (at the expense of mesh quality). |
-
-## Image Processing Operations
-
-A key part of the EMI-Mesh workflow is the `processing` block in your config file. You can define a sequential list of operations to clean, smooth, and manipulate the segmentation data before meshing. The operations are based on [nbmorph](https://github.com/MariusCausemann/nbmorph) and are multithreaded.
-
-Operations are defined as a list of strings under `processing: operation`. Each string follows the format:
-`"command arg1=value1 arg2=value2 ..."`
-
-### Available Operations
+Operations are listed under `processing: operation` as strings of the form `"command arg1=value1 ..."` and are applied in order. They are based on [nbmorph](https://github.com/MariusCausemann/nbmorph) and are multithreaded. Any `labels` argument refers to the cell IDs of the original segmentation.
 
 | Operation | Arguments | Description |
 | :--- | :--- | :--- |
-| **`merge`** | `labels` (list) | Merges all provided labels into the first label in the list. Useful for combining fragments of the same cell. |
-| **`ncells`** | `ncells` (int)<br>`keep_cell_labels` (list, optional) | Filters the image to keep only the *N* largest cells (by volume). Use `keep_cell_labels` to ensure specific IDs are not filtered out. |
-| **`dilate`** | `radius` (int)<br>`labels` (list, optional) | Expands labels by the specified radius (in pixels). If `labels` is provided, only those specific cells are dilated. |
-| **`erode`** | `radius` (int)<br>`labels` (list, optional) | Shrinks labels by the specified radius. If `labels` is provided, only those specific cells are eroded. |
-| **`smooth`** | `radius` (int)<br>`iterations` (int)<br>`labels` (list, optional) | smooths the cell boundaries using morphological opening and closing. |
-| **`removeislands`** | `minsize` (int) | Removes disconnected components (dust) smaller than the specified voxel count. |
+| **`merge`** | `labels` | Merge all labels into the first one. |
+| **`ncells`** | `ncells`, `keep_cell_labels` | Keep the `N` largest cells, plus the listed ones. |
+| **`dilate`** / **`erode`** | `radius`, `labels` | Grow or shrink all cells, or only the listed ones. `erode` also takes `struct_sequence` (default: `B` for `radius=1`, `DDB` otherwise). |
+| **`smooth`** | `radius`, `iterations`, `labels` | Morphological opening and closing. |
+| **`removeislands`** | `minsize` | Remove components smaller than `minsize` voxels. |
+| **`prune_tips`** | `iterations` | Remove voxels with at most one face neighbour of the same cell (one-voxel spikes). One pass by default; `iterations=None` repeats until none is left. |
+| **`reconnect`** | `s`, `t` | Join the cuts that the operations before it (since the start or the last `reconnect`) made through a cell, up to the length scale `s` (voxels, default 20): a cut is found within a tile of 3`s` voxels, and the cheapest path through the cell's original voxels is restored, thickened by `t` (default 2). Small loops (below about `s`) that an operation cut stay cut. Works on a window of a larger image (same grid, margin about 2.5`s`). |
+| **`remove_pinches`** | `separate_cells` | Repair edge and corner contacts between voxels of the same cell (and of the ECS), so that surface nets gives a manifold surface. A contact is separated where a voxel can be taken without splitting a cell; otherwise a cell grows (preferably not next to another cell) or a voxel is exchanged between cells. Never splits a cell. |
+| **`separate_labels`** | `side`, `connectivity`, `avoid_pinches`, `erode_background`, `detour` | Separate touching cells by ECS where that keeps every cell's topology (nbmorph); contacts where no voxel can be removed are kept. Works on a window of a larger image. |
+| **`separate_cells`** | `workers`, `cell`, `max_rounds` | Remove the remaining contacts between cells (26-neighbourhood) without cutting off, deleting or disconnecting any piece of a cell and without creating pinches, changing as few voxels as possible per contact site (see below). Works on a window of a larger image. |
+| **`fill_handles`** | `thickness`, `max_loop_length`, `workers` | Close handles (tunnels) of cells with thin membranes. |
+| **`roigenerate`** / **`roiapply`** | `labels` | Create a mask from the listed cells, and later set everything outside it to 0. |
+| **`roi<op>`** | as `<op>` | Apply an operation to the mask, e.g. `roidilate radius=80`. |
 
-### Region of Interest (ROI) Operations
-You can generate a mask (ROI) based on specific cells and apply operations to that mask before applying it back to the image. This is useful for masking out areas surrounding specific cells.
+See `config_files/` for complete examples, e.g. `cappilary1.yml` for an ROI around a capillary.
 
-| Operation | Arguments | Description |
-| :--- | :--- | :--- |
-| **`roigenerate`** | `labels` (list) | Creates a binary ROI mask containing the specified labels. |
-| **`roiapply`** | *None* | Applies the current ROI mask to the image (sets everything outside the ROI to 0/ECS). |
-| **`roi<op>`** | *Same as op* | Applies a standard operation to the *ROI mask* itself (e.g., `roidilate radius=10`, `roierode`). |
+### Handles
+`fill_handles` closes handles (tunnels) through a cell with a thin membrane, spanned along the shortest loop around each tunnel:
 
-### Examples
+<img src='images/handles.png' width='600'>
 
-**1. Basic Smoothing and Cleaning**
-Standard cleanup for a cortical volume.
+
+### Separating cells
+`separate_labels` (nbmorph) removes most contacts between cells quickly, but only where a voxel can be emptied without changing its cell's topology. `separate_cells` removes the rest: it solves every remaining contact site as a small 0/1 program ([HiGHS](https://highs.dev)). In a box around the site, the voxels within 2 of a contact are free, and each one keeps its cell or becomes ECS; ECS voxels next to a cell may join it. The constraints forbid contacts and pinches and keep every piece of a cell connected; the objective is the number of changed voxels. Below (`python images/plot_separation.py images/separation.png`), two one-voxel processes cross: emptying either contact voxel would cut a process, so cell 2 is routed over cell 1. In the second row, two neurites of the fan-shaped body (FlyEM male CNS, 16 nm voxels, processed as in the script) still touch after `separate_labels`; they are separated with 11 voxels changed. Sites are taken on a lattice fixed in whole-image coordinates, so a block with a halo gets the same result as the whole image; `workers` solves independent sites in parallel.
+
+<img src='images/separation.png' width='800'>
+
+### Surface smoothing
+The surface nets have their points on the voxel corners. `surface: method` selects how they are smoothed:
+
+- `laplace` (default): constrained Laplacian smoothing; each point moves at most `smoothing_scale` voxels. It shrinks thin processes, and points that reach the limit form spikes.
+- `fair`: volume-preserving fairing. It minimizes the squared Laplacian of the surface, lets points move freely along the normal within `dead_zone` voxels, and keeps every point within `max_distance` voxels of the voxel surface; the limit is enforced during the iterations, so it creates no spikes. A second pass restores the volume of every cell locally (the median cell changes by less than 0.1 %, small cells by a few percent). It is local: with `influence_radius: R`, no surface point depends on a voxel more than `R` voxels away (bitwise, independent of the number of threads), so a block cut out of the image gives the same surface as the whole image at points more than `R` voxels from the block's faces (if its voxel coordinates are the same numbers, e.g. integer nm). It takes about 15 s for 10⁶ faces without a limit, and 2–3 s with `influence_radius: 50`–`100`.
+
+Below, a close-up of a cell from a 2 µm cube of the FlyEM male CNS (16 nm voxels, `python images/plot_fairing.py images/fairing.png`), with the volume change of the whole cell. The Laplacian smoothing shrinks the cell by 35 % and leaves spikes; the fairing keeps most of its volume (−3.6 % for this small cell) and has no spikes.
+
+<img src='images/fairing.png' width='800'>
+
 ```yaml
-processing:
-  operation:
-    - "removeislands minsize=5000"    # Remove small noise
-    - "dilate radius=1"               # Close small gaps
-    - "smooth iterations=1 radius=1"  # Smooth boundaries
-    - "erode radius=1"                # Create gaps between cells
+surface:
+  method: fair
+  max_distance: 1        # voxels
+  influence_radius: 100  # voxels (optional; default: no limit)
 ```
 
-**2. Targeting a Specific Cell (Astrocyte)**
-Filter for 1 cell, but ensure a specific ID is kept, then smooth.
-```yaml
-processing:
-  operation:
-    - "ncells ncells=1 keep_cell_labels='[864691136194301772]'"
-    - "smooth iterations=1 radius=2"
-    - "erode radius=1"
-```
+The same cell faired with different ranges of influence (`python images/plot_fairing_range.py images/fairing_range.png`). Ten voxels leave room for only a few steps; from 50 voxels on, the surface is close to the unlimited one.
 
-**3. Complex ROI Manipulation (Capillary)**
-Merge fragments, clean noise, then create a large masked area around a specific capillary cell to exclude distant neighbors.
-```yaml
-processing:
-  operation:
-    # Merge fragmented labels into one ID
-    - "merge labels='[864691136534887842, 864691135476973891]'"
-    # Clean up
-    - "removeislands minsize=5000"
-    - "dilate radius=5"
-    - "smooth iterations=2 radius=4"
-    - "erode radius=1"
-    # Create a mask based on the main capillary label
-    - "roigenerate labels='[864691136534887842]'"
-    # Expand the mask significantly
-    - "roidilate radius=80"
-    # Apply mask (delete everything outside the expanded capillary area)
-    - "roiapply"
+<img src='images/fairing_range.png' width='800'>
+
+### ECS share
+With `surface: ecs_share`, all cell–ECS interfaces are moved by a common offset until the ECS takes that share of the volume. The bounding box is kept, and cells and gaps stay at least `ecs_min_width` thick. Below, the ECS share of a dense crop is lowered from 23 % to 18 % (right: zoomed region, with the voxel grid).
+
+<img src='images/ecs_share.png' width='700'>
+
+This adjustment is limited in range: Set the rough ECS share with the voxel operations (e.g. `erode`, `dilate`), and use `ecs_share` to fine-tune it.
+
+### Curved meshes
+fTetWild meshes the simplified surface with straight-sided tetrahedra, which cut the corners of curved membranes. With `meshing: curved: true`, the mesh is converted to quadratic (10-node) tetrahedra, and the nodes on the membranes and on the boundary are moved onto the input surface of the mesh step (the fine surface before simplification), onto the part with the same two labels. Nodes move step by step, and a step that would push a cell below half its initial quality, or below 0.1 (whichever is higher, but at most the initial quality), is shortened or skipped, so no cell is inverted. The number of cells is unchanged.
+
+The figure shows a dendritic spine from an 800 nm crop (20 nm voxels): its input surface, and the straight and curved meshes colored by the distance to it, with whole tetrahedra (gray) at the crop box. Over all membranes of the crop, curving reduces the mean distance from 3.4 nm to 1.0 nm, and the 95th percentile from 7.8 nm to 3.6 nm. The mean volume error of the cells drops from 7.5 % to 1.9 % (max. 15 % to 6 %). A few nodes cannot reach the surface without inverting a cell, some larger distances remain. Curving costs some cell quality: the mean minimal scaled Jacobian decreases from 0.59 to 0.51, and the minimum from 0.13 to 0.10.
+
+<img src='images/curved.png' width='800'>
+
+## Python API
+The pipeline steps can also be called from Python:
+
+```python
+import pyvista as pv
+from imagemesh.image import np2pv
+from imagemesh.tetmesh import mesh_surface
+
+from emimesh.clients.generate_mesh import curve_mesh
+from emimesh.download_data import download_cloudvolume
+from emimesh.ecs_share import adjust_ecs_share
+from emimesh.extract_surfaces import extract_surface
+from emimesh.process_image_data import process_image
+
+# a 2 µm cube of the MICrONS segmentation (position in voxels, size in nm)
+url = "precomputed://gs://iarpa_microns/minnie/minnie65/seg_m1300"
+img, res = download_cloudvolume(url, mip=1, pos=[162258, 200928, 20530], physical_size=[2000] * 3)
+raw = np2pv(img, res)
+
+ops = [
+    ["smooth", "iterations=1", "radius=2"],
+    ["erode", "radius=1"],
+    ["removeislands", "minsize=150"],  # fragments too small to mesh
+]
+img, *_ = process_image(raw, dx=20, operations=ops)  # cells get the labels 2, 3, ...
+surf = extract_surface(img)  # multi-label surface, ECS = 1; method="fair" for fairing
+surf, _, share = adjust_ecs_share(surf, 0.3)  # optional, takes a few minutes
+mesh, _ = mesh_surface(surf, envelopsize=8, simplify_eps=3)
+mesh = curve_mesh(mesh, surf)  # optional: curved 10-node tetrahedra
+pv.save_meshio("mesh.xdmf", mesh)
 ```
 
 ## Output
-The output consists of the following directories:
-* raw: The downloaded segmentation as in `.vti` format, suitable for e.g. paraview
-* processed: The processed image in `.vti` format
-* surfaces: The surfaces of the extracted cells in `.ply` format, again suitable for visualization with paraview or usage in other meshing software
-* meshes: The generated volumetric meshes in `.xdmf` format, containing labels for the extracellular space (label 1) and increasing integer values (2,..., N) for all cells. A mapping between the labels and the original cell id in the base segmenation is provided in the `processed/.../imagestatistics.yml`file.
+Results are written to `results/<name>/`:
+* `raw/`, `processed/`: the downloaded and the processed label image (`.vti`). `processed/imagestatistic.yml` maps the mesh labels to the original cell IDs.
+* `surfaces/`: the multi-label surfaces (`.vtk`), with the labels on both sides of each face in `boundary_labels`. These are `surf_smooth.vtk`, `surf_ecs.vtk` (only with `ecs_share`) and `surf_dec.vtk` (simplified, the input of fTetWild).
+* `meshes/`: the tetrahedral mesh (`mesh.xdmf`) with cell data `label` (1 = ECS, 2…N = cells), plus mesh statistics and a screenshot. With `curved: true`, the mesh has quadratic tetrahedra (`tetra10`), and the volumes and areas in the statistics are integrated over the curved cells.

@@ -39,7 +39,8 @@ jobs:
           environment-file: workflow/envs/environment.yml
           activate-environment: emimesh 
           auto-activate-base: false
-          miniforge-version: latest
+          # 26.9.4-0 breaks conda init on Windows (conda-forge/miniforge#913)
+          miniforge-version: 26.7.2-0
           channels: conda-forge,bioconda
           conda-remove-defaults: "true"
           
@@ -47,13 +48,13 @@ jobs:
       - name: Install Missing Tools (Linux/Win)
         if: runner.os != 'macOS'
         run: |
-          conda install snakemake mesalib pytest
+          conda install snakemake mesalib pytest igl
 
       # 2. Install for macOS (Excludes mesalib)
       - name: Install Missing Tools (macOS)
         if: runner.os == 'macOS'
         run: |
-          conda install snakemake pytest
+          conda install snakemake pytest igl
 
       - name: Run unit tests
         run: |
