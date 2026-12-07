@@ -2,9 +2,48 @@ import argparse
 from pathlib import Path
 from imagemesh.image import np2pv
 from emimesh.download_data import download_webknossos, download_cloudvolume
-from emimesh.cave_query import get_cell_info
+from emimesh.cave_query import get_cell_info, get_cell_pair_info
 
-def main():
+
+def parse_cell_selection(cell_idx, cell_idxs, cell_ids):
+    """Which cells the config asks for.
+
+    ("single", idx)          -> cell_idx, one cell of cell_type (the default)
+    ("pair_idxs", [a, b])    -> two indices into the same type-filtered table
+    ("pair_ids", [id1, id2]) -> two explicit MICrONS root ids, the reproducible
+                                form that find_neuron_pairs.py emits
+
+    A pair key replaces the single-cell selection rather than adding to it, so
+    cell_idx alongside one is a config that does not say what it wants: that
+    raises. cell_idx None (omitted) means index 0, the old default.
+    """
+    if cell_idxs is not None and cell_ids is not None:
+        raise ValueError("give either cell_idxs or cell_ids, not both")
+    if cell_idx is not None and (cell_idxs is not None or cell_ids is not None):
+        raise ValueError(
+            f"cell_idx ({cell_idx}) selects one cell and cannot be combined with "
+            f"{'cell_idxs' if cell_idxs is not None else 'cell_ids'}, which selects a pair. "
+            f"Drop cell_idx from the config."
+        )
+
+    for name, pair in (("cell_idxs", cell_idxs), ("cell_ids", cell_ids)):
+        if pair is None:
+            continue
+        if len(pair) != 2:
+            raise ValueError(f"{name} must name two cells, got {len(pair)}: {pair}")
+        if pair[0] == pair[1]:
+            raise ValueError(f"{name} names the same cell twice: {pair[0]}. A cell cannot be its own partner.")
+
+    if cell_ids is not None:
+        return ("pair_ids", cell_ids)
+    if cell_idxs is not None:
+        return ("pair_idxs", cell_idxs)
+    return ("single", 0 if cell_idx is None else cell_idx)
+
+
+def build_parser():
+    """The CLI, split out of main() so the argument wiring is testable without
+    reaching CAVE or CloudVolume."""
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--cloudpath",
@@ -55,9 +94,28 @@ def main():
     )
     parser.add_argument(
         "--cell_idx",
-        help="index of the cell type from table to download (optional) ",
+        help="index of the cell type from table to download (optional, default 0). "
+             "None rather than 0 by default so that giving it alongside a pair key "
+             "can be told apart from leaving it out.",
         type=int,
-        default=0,
+        default=None,
+    )
+    parser.add_argument(
+        "--cell_idxs",
+        help="two indices into the cell type table, to download a pair of whole cells "
+             "instead of one (optional). The Snakefile turns a YAML list into repeated flags.",
+        type=int,
+        action="append",
+        default=None,
+    )
+    parser.add_argument(
+        "--cell_ids",
+        help="two MICrONS root ids, to download that specific pair of whole cells "
+             "(optional). The reproducible form - see scripts/find_neuron_pairs.py. "
+             "int, never float: a root id is ~8.6e17 and does not survive a double.",
+        type=int,
+        action="append",
+        default=None,
     )
     parser.add_argument(
         "--cell_padding",
@@ -78,11 +136,17 @@ def main():
         default="soma",
     )
 
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
 
     position_resolution = [float(r) for r in args.position_resolution.split("-")]
 
-    if args.cell_type is not None:
+    selection = parse_cell_selection(args.cell_idx, args.cell_idxs, args.cell_ids)
+
+    if args.cell_type is not None or selection[0] != "single":
         # Check if cloudvolume is available
         try:
             import cloudvolume
@@ -90,18 +154,34 @@ def main():
             raise ImportError(
                 "cloudvolume is required for downloading specific cell types. Please install it with 'pip install cloud-volume'."
             )
-        
-        cell_id, bbox = get_cell_info(
-            table_name=args.cell_table_name,
-            cloud_path=args.cloudpath,
-            cell_type=args.cell_type,
-            cell_neuron_type=args.cell_neuron_type,
-            idx=args.cell_idx,
-            padding_voxels=args.cell_padding,
-            max_size_nm=int(args.size),
-            point_type=args.cell_point_type,
-            output=args.output,
-        )
+
+        mode, cells = selection
+        if mode == "single":
+            cell_id, bbox = get_cell_info(
+                table_name=args.cell_table_name,
+                cloud_path=args.cloudpath,
+                cell_type=args.cell_type,
+                cell_neuron_type=args.cell_neuron_type,
+                idx=cells,
+                padding_voxels=args.cell_padding,
+                max_size_nm=int(args.size),
+                point_type=args.cell_point_type,
+                output=args.output,
+            )
+            cell_ids = [cell_id]
+        else:
+            pair_kwargs = {"cell_ids": cells} if mode == "pair_ids" else {"cell_idxs": cells}
+            cell_ids, bbox = get_cell_pair_info(
+                table_name=args.cell_table_name,
+                cloud_path=args.cloudpath,
+                cell_type=args.cell_type,
+                cell_neuron_type=args.cell_neuron_type,
+                padding_voxels=args.cell_padding,
+                max_size_nm=int(args.size),
+                point_type=args.cell_point_type,
+                output=args.output,
+                **pair_kwargs,
+            )
 
         img, res = download_cloudvolume(
             args.cloudpath,
@@ -109,7 +189,7 @@ def main():
             None,
             None,
             position_resolution=position_resolution,
-            cell_id_bbox_surrounding=(cell_id, bbox, args.cell_keep_surrounding.lower() == "true"),
+            cell_ids_bbox_surrounding=(cell_ids, bbox, args.cell_keep_surrounding.lower() == "true"),
         )
 
     else:

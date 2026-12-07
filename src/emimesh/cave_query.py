@@ -3,6 +3,7 @@ import os
 
 import numpy as np
 import pandas as pd
+import yaml
 from pathlib import Path
 from caveclient import CAVEclient
 from cloudvolume import CloudVolume, Bbox
@@ -162,22 +163,30 @@ def filter_df_by_proofread_cells(df, proofread_status=["axon_fully_extended"], c
 
     return df[mask].reset_index(drop=True)
     
-def skeleton_bounding_box(cell_id, cloud_path="minnie65_public", padding_voxels=20):
+def skeleton_vertices_voxels(cell_id, cloud_path="minnie65_public"):
+    """The cell's skeleton vertices in viewer voxels, (4,4,40) nm.
+
+    Split out of skeleton_bounding_box so the pair path can measure how much of
+    a skeleton the bounding box clips away without downloading it a second time.
+    """
+    client = CAVEclient(cloud_path)
+    skel_dict = client.skeleton.get_skeleton(cell_id, output_format='dict')
+    resolution = np.array(client.info.viewer_resolution())
+    return np.asarray(skel_dict["vertices"]) / resolution
+
+
+def skeleton_bounding_box(cell_id, cloud_path="minnie65_public", padding_voxels=20,
+                          vertices_voxels=None):
     """
     Download the skeleton for a given cell ID and create a bounding box.
     See: https://tutorial.microns-explorer.org/quickstart_notebooks/07-cave-download-skeleton.html
+
+    vertices_voxels: pass an already-downloaded skeleton to skip the query.
     """
 
-    # Download the skeleton for the given cell ID
-    client = CAVEclient(cloud_path)
-    # print("Downloading skeleton for cell ID:", cell_id)
-    dict = client.skeleton.get_skeleton(cell_id, output_format='dict') 
-    vertices = dict["vertices"]
+    if vertices_voxels is None:
+        vertices_voxels = skeleton_vertices_voxels(cell_id, cloud_path)
 
-    # nm to voxel
-    resolution = np.array(client.info.viewer_resolution())
-    vertices_voxels = vertices / resolution
-    
     # Find the minimum and maximum coordinates across all X, Y, Z vertices
     min_coords = np.floor(np.min(vertices_voxels, axis=0)).astype(int)
     max_coords = np.ceil(np.max(vertices_voxels, axis=0)).astype(int)
@@ -300,17 +309,83 @@ def get_valid_bbox(
 
     return bbox
 
-def cell_url(x, y, z, cell_id, output_folder=None):
-    """Generate url to neuroglancer for the specific neuron
+def pair_valid_bbox(bbox_a, bbox_b, pair_center, max_size_nm, bbox_seg):
+    """Bounding box of a cell pair: the same three-way intersection as
+    get_valid_bbox, with the union of the two skeleton boxes in place of the
+    single one, and the max_size cube centred on the pair rather than on
+    either cell.
 
-    Args:
-        x (int): x in voxel
-        y (int): y in voxel
-        z (int): z in voxel
-        cell_id (uint64): cell_id
-        output_folder (str, optional): Save url to file in folder. Defaults to None.
+    All boxes and pair_center are in MICrONS viewer voxels, (4,4,40) nm.
+    bbox_seg is the segmentation bounds, already resolution-corrected by the
+    caller (get_valid_bbox doubles x and y itself; this function does not,
+    so the pair and single-cell paths can share one corrected box).
     """
-    state_json = {
+    bbox_union = Bbox.expand(bbox_a, bbox_b)
+
+    # Org res (4,4,40) nm for minnie65
+    max_size_voxels = np.array([max_size_nm, max_size_nm, max_size_nm]) / np.array([4, 4, 40])
+    bbox_centered_max = Bbox(
+        pair_center - max_size_voxels // 2, pair_center + max_size_voxels // 2, unit="vx"
+    )
+
+    bbox = Bbox.intersection(bbox_union, bbox_centered_max)
+    bbox = Bbox.intersection(bbox, bbox_seg)
+
+    return bbox
+
+
+def skeleton_inside_fraction(vertices_voxels, bbox):
+    """Fraction of a cell's skeleton vertices that survive the bbox clip.
+
+    This is the whole-cell check: a pair whose box cuts one cell in half looks
+    exactly like a pair of whole cells once it is meshed. 0.0 for an empty
+    vertex array, and for a cell the box misses entirely.
+    """
+    vertices_voxels = np.asarray(vertices_voxels, dtype=np.float64)
+    if vertices_voxels.size == 0:
+        return 0.0
+
+    inside = np.all(
+        (vertices_voxels >= np.asarray(bbox.minpt)) & (vertices_voxels <= np.asarray(bbox.maxpt)),
+        axis=1,
+    )
+    return float(np.count_nonzero(inside) / len(inside))
+
+
+def write_clipping_report(output_folder, fractions, threshold=0.95):
+    """Record how much of each cell's skeleton survived the bounding box.
+
+    fractions: {cell_id: fraction in [0, 1]} from skeleton_inside_fraction.
+    Writes clipping_report.yml next to neuroglancer_link.txt and returns the
+    [(cell_id, fraction)] below threshold, warning on each. A deliberately
+    cropped pair is legitimate, so this warns and never raises - but a pair
+    that is silently half a cell is the failure this exists to catch.
+    """
+    Path(output_folder).mkdir(parents=True, exist_ok=True)
+    report = {int(cell_id): float(f) for cell_id, f in fractions.items()}
+    with open(os.path.join(output_folder, "clipping_report.yml"), "w") as f:
+        yaml.dump(report, f, default_flow_style=False)
+
+    below = [(cell_id, f) for cell_id, f in fractions.items() if f < threshold]
+    for cell_id, f in below:
+        print(
+            f"WARNING: only {f:.1%} of cell {cell_id}'s skeleton is inside the bounding box "
+            f"(threshold {threshold:.0%}). The mesh will hold a cropped cell, not a whole one. "
+            f"Raise 'size' or pick a closer pair."
+        )
+    return below
+
+
+def neuroglancer_state(position, cell_ids):
+    """Neuroglancer state JSON showing every cell of cell_ids at position.
+
+    position is in (4,4,40) nm voxels. The ids go in as strings, which is both
+    what neuroglancer expects and what keeps a ~8.6e17 root id exact through
+    JSON (a JSON number would round-trip through a double).
+    """
+    x, y, z = position
+    segments = [str(int(cell_id)) for cell_id in cell_ids]
+    return {
         "dimensions": {
             "x": [4e-09,"m"],
             "y": [4e-09,"m"],
@@ -339,8 +414,8 @@ def cell_url(x, y, z, cell_id, output_folder=None):
             "annotationColor": "#8f8f8a",
             "selectedAlpha": 0.41,
             "notSelectedAlpha": 0.06,
-            "segments": [f"{cell_id}"],
-            "segmentQuery": f"{cell_id}",
+            "segments": segments,
+            "segmentQuery": " ".join(segments),
             "colorSeed": 1689220695,
             "name": "seg65"
             },
@@ -357,6 +432,16 @@ def cell_url(x, y, z, cell_id, output_folder=None):
         }
     }
 
+def cell_url(x, y, z, cell_id, output_folder=None):
+    """Generate url to neuroglancer for the specific neuron, or for a pair.
+
+    cell_id: one id, or a list of them - a pair comes out as a single link with
+    both cells selected.
+    output_folder (str, optional): Save url to file in folder. Defaults to None.
+    """
+    cell_ids = cell_id if isinstance(cell_id, (list, tuple, np.ndarray)) else [cell_id]
+    state_json = neuroglancer_state([x, y, z], cell_ids)
+
     json_str = json.dumps(state_json, separators=(',', ':'))
     encoded_json = urllib.parse.quote(json_str)
     full_url = f"https://neuroglancer-demo.appspot.com/#!{encoded_json}"
@@ -371,14 +456,47 @@ def cell_url(x, y, z, cell_id, output_folder=None):
         print(f"Shortener failed: {e}")
         url = full_url  # Fallback to the long URL if the API fails
 
-    print(f"Neuroglancer link for cell {cell_id}: {url}")
+    ids_str = ", ".join(str(int(i)) for i in cell_ids)
+    print(f"Neuroglancer link for cell {ids_str}: {url}")
 
     if output_folder is not None:
         Path(output_folder).mkdir(parents=True, exist_ok=True)
         output_file = os.path.join(output_folder, f"neuroglancer_link.txt")
         with open(output_file, 'w') as f:
-            f.write(f"Cell ID: {cell_id}\n")
+            f.write(f"Cell ID: {ids_str}\n")
             f.write(f"Neuroglancer link: {url}\n")
+
+def cached_cell_table(table_name, cloud_path):
+    """The cell type table, filtered to the segmentation bounds, cached on disk.
+
+    The cache key is the path alone, not the table name: a run that changes
+    cell_table_name must clear .cache/filtered_cell_table.pickle. That is the
+    behaviour this was extracted from, kept as-is.
+    """
+    if os.path.exists(".cache/filtered_cell_table.pickle"):
+        return pd.read_pickle(".cache/filtered_cell_table.pickle")
+
+    # Filter the dataframe for out of bounds of cloud volume bounds
+    df = get_cell_type_table(table_name)
+    df = filter_df_by_bbox(df, cloud_path)
+
+    Path(".cache").mkdir(parents=True, exist_ok=True)
+    df.to_pickle(".cache/filtered_cell_table.pickle")
+    return df
+
+
+def segmentation_bbox(cloud_path):
+    """Segmentation bounds in viewer voxels, (4,4,40) nm.
+
+    CloudVolume reports them at the segmentation's own mip 0, (8,8,40) nm, so x
+    and y double. get_valid_bbox does the same correction inline for the
+    single-cell path; keep the two in step.
+    """
+    bbox_seg = CloudVolume(cloud_path, use_https=True, mip=0, bounded=True).bounds
+    bbox_seg.minpt[:2] *= 2
+    bbox_seg.maxpt[:2] *= 2
+    return bbox_seg
+
 
 def get_cell_info(
         table_name="aibs_metamodel_celltypes_v661",
@@ -394,16 +512,7 @@ def get_cell_info(
     """
     Get information about a specific cell from the specified table.
     """
-    # Get the cell type table
-    if os.path.exists(".cache/filtered_cell_table.pickle"):
-        df = pd.read_pickle(".cache/filtered_cell_table.pickle")
-    else:
-        # Filter the dataframe for out of bounds of cloud volume bounds
-        df = get_cell_type_table(table_name)
-        df = filter_df_by_bbox(df, cloud_path)
-        
-        Path(".cache").mkdir(parents=True, exist_ok=True)
-        df.to_pickle(".cache/filtered_cell_table.pickle")
+    df = cached_cell_table(table_name, cloud_path)
 
     # Extract one cell
     if cell_type == "neuron" and cell_neuron_type is not None:
@@ -444,6 +553,120 @@ def get_cell_info(
     print(f'Final bounding box coordinates: {bbox.minpt} to {bbox.maxpt} in voxels.')
     
     return cell_id, bbox
+
+
+def get_cell_pair_info(
+        table_name="aibs_metamodel_celltypes_v661",
+        cloud_path="precomputed://gs://iarpa_microns/minnie/minnie65/seg_m1300",
+        cell_ids=None,
+        cell_idxs=None,
+        cell_type=None,
+        cell_neuron_type=None,
+        padding_voxels=100,
+        max_size_nm=100_000,
+        point_type="soma",
+        output="data.xdmf"
+    ):
+    """
+    Resolve a pair of cells and the bounding box that holds both of them whole.
+
+    Exactly one of:
+        cell_ids  -> two MICrONS root ids, the reproducible form
+        cell_idxs -> two indices into the same type-filtered table get_cell_info
+                     indexes into, so cell_type / cell_neuron_type matter only here
+
+    The box is the union of the two skeleton boxes, capped by a max_size_nm cube
+    centred on the midpoint of the pair (not on either cell) and clipped to the
+    segmentation. Writes clipping_report.yml beside the neuroglancer link: a box
+    that crops one cell is the failure this pathway is most likely to hide.
+
+    Returns (cell_ids, bbox) with cell_ids a list of two np.uint64.
+    """
+    if (cell_ids is None) == (cell_idxs is None):
+        raise ValueError("get_cell_pair_info needs exactly one of cell_ids and cell_idxs")
+
+    df = cached_cell_table(table_name, cloud_path)
+
+    if cell_idxs is not None:
+        if len(cell_idxs) != 2:
+            raise ValueError(f"cell_idxs must name two cells, got {len(cell_idxs)}")
+        if cell_type == "neuron" and cell_neuron_type is not None:
+            print(f"Filtering for specific neuron type: {cell_neuron_type}")
+            cell_df = df[df['cell_type'] == cell_neuron_type]
+        else:
+            print(f"Filtering for cell type: {cell_type}")
+            cell_df = df[df['cell_type_basic'] == cell_type]
+        for idx in cell_idxs:
+            if idx >= len(cell_df):
+                raise IndexError(f"Index {idx} is out of bounds for cell type '{cell_type}' with {len(cell_df)} entries.")
+        cell_ids = [cell_df["pt_root_id"].values[idx].astype(np.uint64) for idx in cell_idxs]
+    else:
+        if len(cell_ids) != 2:
+            raise ValueError(f"cell_ids must name two cells, got {len(cell_ids)}")
+        if cell_ids[0] == cell_ids[1]:
+            raise ValueError(f"cell_ids names the same cell twice: {cell_ids[0]}. A cell cannot be its own partner.")
+        cell_ids = [np.uint64(cell_id) for cell_id in cell_ids]
+
+    # soma positions and skeletons; one skeleton download per cell, reused for
+    # both the bounding box and the clipping fraction
+    centers = []
+    vertices = {}
+    for cell_id in cell_ids:
+        row = df[df["pt_root_id"] == cell_id]
+        if len(row) == 0:
+            raise ValueError(
+                f"Cell {cell_id} is not in table '{table_name}' within the segmentation bounds. "
+                f"Check the id, or delete .cache/filtered_cell_table.pickle if the table changed."
+            )
+        print(f"Cell ID: {cell_id} with type {row['cell_type'].values[0]} from table '{table_name}'.")
+
+        vertices[int(cell_id)] = skeleton_vertices_voxels(cell_id)
+        if point_type == "soma":
+            centers.append(np.asarray(row["pt_position"].values[0], dtype=np.float64))
+        else:
+            centers.append(np.asarray(get_skeleton_point(cell_id, point_type), dtype=np.float64))
+
+    pair_center = np.mean(centers, axis=0)
+    print(f"Pair center (midpoint of the two {point_type} points): {pair_center}")
+
+    bboxes = [
+        skeleton_bounding_box(cell_id, padding_voxels=padding_voxels,
+                              vertices_voxels=vertices[int(cell_id)])
+        for cell_id in cell_ids
+    ]
+    bbox = pair_valid_bbox(
+        bboxes[0], bboxes[1], pair_center, max_size_nm, segmentation_bbox(cloud_path)
+    )
+
+    print(f"Bounding box {bbox}\n With volume {bbox.size3()} ({bbox.size3() * np.array([4,4,40]) * 1e-3} mum^3)")
+
+    fractions = {
+        int(cell_id): skeleton_inside_fraction(vertices[int(cell_id)], bbox) for cell_id in cell_ids
+    }
+    write_clipping_report(Path(output).parent, fractions)
+
+    # A fraction of 0 is not a crop, it is a miss: Bbox.expand is the box AROUND
+    # the two cells, so a max_size cap that is small against their separation
+    # carves a slab out of the empty space BETWEEN them. Stop here - the next
+    # step is the download, and failing there reports a missing cell id, which
+    # points at the wrong cause.
+    missing = [cell_id for cell_id, f in fractions.items() if f == 0.0]
+    if missing:
+        # centers are in (4,4,40) nm voxels
+        separation_nm = np.linalg.norm((centers[0] - centers[1]) * np.array([4, 4, 40]))
+        raise ValueError(
+            f"The pair bounding box contains none of cell {missing}. The two {point_type} "
+            f"points are {separation_nm * 1e-3:.0f} um apart while size is "
+            f"{max_size_nm * 1e-3:.0f} um: raise size to cover both, or pick a closer "
+            f"pair with scripts/find_neuron_pairs.py."
+        )
+
+    # one link showing both cells, centred on the pair
+    x, y, z = (int(c) for c in pair_center)
+    cell_url(x, y, z, cell_ids, Path(output).parent)
+
+    return cell_ids, bbox
+
 
 if __name__ == "__main__":
     # Show count of neurons and non-neurons in the table
