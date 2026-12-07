@@ -20,25 +20,6 @@ Then run the pipeline on an example configuration:
 snakemake --configfile config_files/cortical_mm3.yml --use-conda --cores 8
 ```
 
-### CAVEclient authentication
-
-If using caveclient (to get one neuron etc.) set up a authentication token ([docs](https://www.caveconnecto.me/CAVEclient/tutorials/authentication/)):
-1. Activate conda env
-2. pip install caveclient
-3. run python
-```python
-from caveclient import CAVEclient
-client = CAVEclient()
-auth = client.auth
-
-auth.get_new_token()
-# Follow commands
-
-new_token = "your-token-from-website" # This is the text you see after you visit the website.
-auth.save_token(token=new_token)
-print(f"My token is now: {auth.token}")
-```
-
 ## Pipeline
 
 <img src='images/pipeline_overview.png' width='800'>
@@ -192,3 +173,22 @@ Results are written to `results/<name>/`:
 * `raw/`, `processed/`: the downloaded and the processed label image (`.vti`). `processed/imagestatistic.yml` maps the mesh labels to the original cell IDs.
 * `surfaces/`: the multi-label surfaces (`.vtk`), with the labels on both sides of each face in `boundary_labels`. These are `surf_smooth.vtk`, `surf_ecs.vtk` (only with `ecs_share`) and `surf_dec.vtk` (simplified, the input of fTetWild).
 * `meshes/`: the tetrahedral mesh (`mesh.xdmf`) with cell data `label` (1 = ECS, 2…N = cells), plus mesh statistics and a screenshot. With `curved: true`, the mesh has quadratic tetrahedra (`tetra10`), and the volumes and areas in the statistics are integrated over the curved cells.
+
+### CAVEclient authentication
+
+If using caveclient (to get one neuron etc.) set up a authentication token ([docs](https://www.caveconnecto.me/CAVEclient/tutorials/authentication/)):
+1. Activate conda env
+2. pip install caveclient
+3. run python
+```python
+from caveclient import CAVEclient
+client = CAVEclient()
+auth = client.auth
+
+auth.get_new_token()
+# Follow commands
+
+new_token = "your-token-from-website" # This is the text you see after you visit the website.
+auth.save_token(token=new_token)
+print(f"My token is now: {auth.token}")
+```
