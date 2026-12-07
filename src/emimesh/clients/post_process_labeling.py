@@ -5,55 +5,23 @@ import argparse
 from pathlib import Path
 from emimesh.cave_query import get_cell_type_table
 # from cave_query import get_cell_type_table
-import json
-import re
+from emimesh.extract_surfaces import ECS_LABEL
 
-def get_csg_leaf_order(node, leaves=None):
-    """Recursively collect leaf filenames in depth-first (left-to-right) order."""
-    if leaves is None:
-        leaves = []
-
-    if isinstance(node, str):
-        leaves.append(node)
-    elif isinstance(node, dict):
-        if "left" in node:
-            get_csg_leaf_order(node["left"], leaves)
-        if "right" in node:
-            get_csg_leaf_order(node["right"], leaves)
-
-    return leaves
-
-def build_mapping_from_csg(json_path):
-    """Generates a mapping dict: { ftetwild_tag: cell type }
+def build_label_mapping(original_mapping, type_lookup):
     """
-    with open(json_path, "r") as f:
-        csg_tree = json.load(f)
-
-    raw_leaves = get_csg_leaf_order(csg_tree)
-
-    # Maintain first-appearance order of unique surface files
-    unique_leaves = []
-    for leaf in raw_leaves:
-        if leaf not in unique_leaves:
-            unique_leaves.append(leaf)
-
+    {mesh_label: cell type} for one of the cell type columns.
+    """
     mapping = {}
-    for i, leaf in enumerate(unique_leaves):
-        # Match digits before .ply (e.g. '5.ply' -> 5)
-        match = re.search(r"(\d+)\.ply$", leaf)
-
-        ftet_tag = i + 1 # Default ftetwild ordering starts at 1
-
-        if match:
-            original_marker = int(match.group(1))
-            mapping[ftet_tag] = original_marker
-        else:
-            # Handle non-numbered surfaces like 'roi.ply'
-            mapping[ftet_tag] = "roi"
-
+    for cell_id, mesh_label in original_mapping.items():
+        if mesh_label == 0:
+            continue  # outside the domain; the background becomes ECS_LABEL
+        mapping[mesh_label] = type_lookup.get(str(cell_id), "unknown")
+    mapping[ECS_LABEL] = "extracellular"
     return mapping
 
-def process_folder(stats_path, cell_type_lookup, csgtree_path, output_path):
+
+def process_folder(stats_path, cell_type_lookup, output_path,
+                   neuron_type_lookup=None, neuron_type_output_path=None):
     """
     Processes a single result folder to create cell_type_mapping.yml.
     """
@@ -72,30 +40,17 @@ def process_folder(stats_path, cell_type_lookup, csgtree_path, output_path):
 
     original_mapping = data['mapping']
 
-    # Create the mesh_label -> cell_type mapping
-    label_to_type = {}
-    for cell_id, mesh_label in original_mapping.items():
-        if mesh_label == 0:
-            label_to_type[0] = "extracellular"
-            continue
-
-        sid = str(cell_id)
-        cell_type = cell_type_lookup.get(sid, "unknown")
-        label_to_type[mesh_label] = cell_type
-
-    # Reorder the mapping based on ftetwild order
-    tag_to_marker = build_mapping_from_csg(csgtree_path)
-
-    marker_to_celltype = {}
-    for tag, celltype in label_to_type.items():
-        if tag in tag_to_marker:
-            marker = tag_to_marker[tag]
-            marker_to_celltype[marker] = celltype
-    marker_to_celltype[1] = "extracellular"
-
-    # Save the final mapping
+    # coarse types ("neuron", "astrocyte", ...)
+    label_to_type = build_label_mapping(original_mapping, cell_type_lookup)
     with open(output_path, 'w') as f:
-        yaml.dump(marker_to_celltype, f, default_flow_style=False)
+        yaml.dump(label_to_type, f, default_flow_style=False)
+
+    # the same shape with the specific types ("5P-ET", "23P", ...), so the same
+    # {label: type} filtering works against either file
+    if neuron_type_lookup is not None and neuron_type_output_path is not None:
+        label_to_neuron_type = build_label_mapping(original_mapping, neuron_type_lookup)
+        with open(neuron_type_output_path, 'w') as f:
+            yaml.dump(label_to_neuron_type, f, default_flow_style=False)
 
     return True
 
@@ -110,9 +65,11 @@ def main():
         type=str,
         help="Path to the output file.")
     parser.add_argument(
-        "--csgtree_path",
+        "--neuron_type_output_path",
         type=str,
-        help="Path to the csgtree.json file.")
+        default=None,
+        help="Optional second mapping with the specific cell types (5P-ET, 23P, ...) "
+             "instead of the coarse ones.")
     args = parser.parse_args()
 
     # Load the global cell type table from CAVE or cache
@@ -136,13 +93,19 @@ def main():
     # Set pt_root_id as index for fast lookup
     cell_df['pt_root_id'] = cell_df['pt_root_id'].astype(str)
     cell_type_lookup = cell_df.set_index('pt_root_id')['cell_type_basic'].to_dict()
+    # 'cell_type' is the specific type (5P-ET, 23P, BC, ...); for non-neurons it
+    # is the same value as 'cell_type_basic'
+    neuron_type_lookup = cell_df.set_index('pt_root_id')['cell_type'].to_dict()
     print(f"Loaded {len(cell_type_lookup)} cell type mappings.")
 
     process_folder(
-        Path(args.imagestatistic_path), 
-        cell_type_lookup, 
-        csgtree_path=Path(args.csgtree_path),
-        output_path=Path(args.output_path)
+        Path(args.imagestatistic_path),
+        cell_type_lookup,
+        output_path=Path(args.output_path),
+        neuron_type_lookup=neuron_type_lookup,
+        neuron_type_output_path=(
+            Path(args.neuron_type_output_path) if args.neuron_type_output_path else None
+        ),
     )
 
     print("\nPost-processing complete.")

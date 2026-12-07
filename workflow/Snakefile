@@ -21,15 +21,10 @@ processed_data_path = processed_dir + "processed.vti"
 surf_smooth_path = surf_dir + "surf_smooth.vtk"
 surf_ecs_path = surf_dir + "surf_ecs.vtk"
 surf_dec_path = surf_dir + "surf_dec.vtk"
-
-# FIXME(merge): no rule produces csgtree.json since upstream replaced the CSG-tree
-# pipeline with the surface pipeline above. rule labelMesh still consumes it, so it
-# cannot run until it (and emi-label-meshes) are ported onto surf_dec_path's
-# 'boundary_labels'. Kept defined so the workflow still parses.
-csgtree = surf_dir + "csgtree.json"
 cellsizeplot = processed_dir + "cellsizes.png"
 imagestatistic = processed_dir + "imagestatistic.yml"
 cell_type_mapping = mesh_dir + "cell_type_mapping.yml"
+neuron_type_mapping = mesh_dir + "neuron_type_mapping.yml"
 
 mesh_path = mesh_dir + "mesh.xdmf"
 meshstatistic = mesh_dir + "meshstatistic.yml"
@@ -66,7 +61,8 @@ rule all:
     input:
         mesh_img.format(name=name),
         meshstatistic.format(name=name),
-        cell_type_mapping.format(name=name)
+        cell_type_mapping.format(name=name),
+        neuron_type_mapping.format(name=name)
 
 rule downloadImageData:
     output:
@@ -207,17 +203,17 @@ rule generateAnalysisPlot:
 rule labelMesh:
     input:
         imagestatistic_path=imagestatistic,
-        csgtree_path=csgtree,
     output:
-        cell_type_mapping=cell_type_mapping
+        cell_type_mapping=cell_type_mapping,
+        neuron_type_mapping=neuron_type_mapping
     conda:
         conda_env
     shell:
         """
         emi-label-meshes \
         --imagestatistic_path {input.imagestatistic_path} \
-        --csgtree_path {input.csgtree_path} \
-        --output_path {output.cell_type_mapping}
+        --output_path {output.cell_type_mapping} \
+        --neuron_type_output_path {output.neuron_type_mapping}
         """
 
 
