@@ -79,7 +79,6 @@ def process_folder(stats_path, cell_type_lookup, csgtree_path, output_path):
             label_to_type[0] = "extracellular"
             continue
 
-        # Convert cell_id to string for lookup
         sid = str(cell_id)
         cell_type = cell_type_lookup.get(sid, "unknown")
         label_to_type[mesh_label] = cell_type
@@ -116,7 +115,7 @@ def main():
         help="Path to the csgtree.json file.")
     args = parser.parse_args()
 
-    # 1. Load the global cell type table from CAVE or cache
+    # Load the global cell type table from CAVE or cache
     cache_path = Path(".cache/filtered_cell_table.pickle")
     if cache_path.exists():
         print(f"Loading cell type table from cache: {cache_path}")
