@@ -15,7 +15,8 @@ dependencies = [
     "cloud-volume",
     "connected-components-3d",
     "cmocean",
-    "nbmorph>=0.3.2",
+    # separate_labels is not in the 0.3.2 release on PyPI, only in git
+    "nbmorph @ git+https://github.com/MariusCausemann/nbmorph",
     "networkx",
     "highspy",
     "numba",

@@ -18,7 +18,8 @@ dependencies:
       # - webknossos # Needs to unpin it's zipp versioning, ref: https://github.com/scalableminds/webknossos-libs/issues/1421
       - connected-components-3d
       - cmocean
-      - nbmorph
+      # separate_labels is not in the 0.3.2 release on PyPI, only in git
+      - nbmorph @ git+https://github.com/MariusCausemann/nbmorph
       - caveclient
       - pcg_skel
       - imagemesh @ git+https://github.com/MariusCausemann/imagemesh
