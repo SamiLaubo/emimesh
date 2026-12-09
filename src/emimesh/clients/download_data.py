@@ -3,7 +3,7 @@ from pathlib import Path
 import yaml
 from imagemesh.image import np2pv
 from emimesh.download_data import download_webknossos, download_cloudvolume, label_map_for
-from emimesh.cave_query import get_cell_info, get_cell_pair_info
+from emimesh.cave_query import get_cell_info, get_cell_pair_info, l2_chunk_boxes_nm
 from emimesh.label_map import label_map_path
 
 
@@ -145,12 +145,48 @@ def build_parser():
         type=str,
         default="soma",
     )
+    parser.add_argument(
+        "--block_chunks",
+        help="masked download only: fetch each cell in blocks of this many storage chunks "
+             "per axis (4 -> 256^3 on minnie65) into a file-backed image (an unnamed "
+             "temporary file beside --output), instead of one whole-box mask per cell. The "
+             "same raw.vti; peak RAM image + one block instead of image + one box "
+             "(optional, default off)",
+        type=int,
+        default=None,
+    )
+    parser.add_argument(
+        "--skip_empty_blocks",
+        help="Exact. With --block_chunks: fetch each cell only in the blocks that meet one "
+             "of its chunkedgraph L2 chunks. Needs CAVE; without it every block is fetched, "
+             "with a WARNING. True or False (optional, default False)",
+        type=str,
+        default="False",
+    )
 
     return parser
 
 
+def parse_true_false(name, value):
+    """'True'/'False' as the Snakefile passes a YAML bool, any case. Anything
+    else raises: a typo must not silently mean off."""
+    v = str(value).strip().lower()
+    if v == "true":
+        return True
+    if v == "false":
+        return False
+    raise ValueError(f"{name} must be True or False, got {value!r}")
+
+
 def main():
     args = build_parser().parse_args()
+
+    skip_empty_blocks = parse_true_false("skip_empty_blocks", args.skip_empty_blocks)
+    if skip_empty_blocks and args.block_chunks is None:
+        raise ValueError(
+            "skip_empty_blocks needs block_chunks: skipping works on blocks. "
+            "Set block_chunks (4 -> 256^3 at minnie65's 64^3 chunks) under raw:."
+        )
 
     position_resolution = [float(r) for r in args.position_resolution.split("-")]
 
@@ -194,6 +230,23 @@ def main():
             )
 
         surrounding = args.cell_keep_surrounding.lower() == "true"
+        # where each cell can be: the nm boxes of its chunkedgraph L2 chunks.
+        # Skipping is exact, so a CAVE failure costs time, never voxels: the
+        # run falls back to every block for every cell and says so.
+        keep_boxes_nm = None
+        if skip_empty_blocks:
+            try:
+                keep_boxes_nm = {cell_id: l2_chunk_boxes_nm(cell_id) for cell_id in cell_ids}
+            except Exception as err:
+                print(
+                    f"WARNING: chunkedgraph unavailable ({err}); "
+                    f"fetching every block (same output, slower)"
+                )
+        # the block-wise image is memmapped over an unnamed file beside the
+        # output: on the output's disk, per run, and gone when the run ends
+        memmap_dir = None if args.block_chunks is None else Path(args.output).parent
+        if memmap_dir is not None:
+            memmap_dir.mkdir(exist_ok=True, parents=True)
         img, res = download_cloudvolume(
             args.cloudpath,
             args.mip,
@@ -202,6 +255,9 @@ def main():
             position_resolution=position_resolution,
             cell_ids_bbox_surrounding=(cell_ids, bbox, surrounding),
             dx=args.dx,
+            block_chunks=args.block_chunks,
+            memmap_dir=None if memmap_dir is None else str(memmap_dir),
+            keep_boxes_nm=keep_boxes_nm,
         )
         # Written for EVERY run of this path, single cell as much as pair: the
         # masked download labels voxels 1..N, and without the sidecar
@@ -212,6 +268,13 @@ def main():
         label_map = {} if surrounding else label_map_for(cell_ids)
 
     else:
+        # Refused here, before the try below: its bare `except:` would turn
+        # this error, or any other, into a silent webknossos fallback.
+        if args.block_chunks is not None:
+            raise ValueError(
+                "block_chunks applies to the masked cell download only; the --position "
+                "download is not masked. Drop block_chunks from the config."
+            )
         position = args.position.split("-")
         try:
             size = [int(args.size)] * 3

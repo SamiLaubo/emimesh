@@ -32,7 +32,16 @@ RAW_FORMAT_VERSION = 2
 # everything means a forgotten key costs a redundant download instead.
 # (config_files/sscp_configs/*.yml already carry a `cell_max_size` that no
 # allow-list written here would have known about.)
-RAW_DENY = frozenset({"output"})
+#
+# block_chunks and skip_empty_blocks are the other entries: how the masked
+# download is cut into requests and which of them are sent, not what it
+# downloads. Skipping is exact (blocks meeting the cells' chunkedgraph L2
+# chunks), so the raw.vti is byte-identical with either or both
+# (tests/test_blockwise_download.py, and md5 checks on the real pair), and
+# hashing them would only split one volume in two. Entries written by the
+# earlier, approximate skipping hashed both keys, so they are never served
+# under the keys made here.
+RAW_DENY = frozenset({"output", "block_chunks", "skip_empty_blocks"})
 
 
 def _plain(value):

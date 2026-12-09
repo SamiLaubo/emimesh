@@ -203,6 +203,59 @@ def skeleton_vertices_voxels(cell_id, cloud_path="minnie65_public"):
     return vertices_nm / resolution
 
 
+# L2 node ids per root id, beside SKELETON_CACHE. Unlike a skeleton, never
+# stale: a root id is immutable (an edit makes a NEW root id), so the set of its
+# L2 nodes never changes.
+L2_CACHE = ".cache/l2"
+
+
+def l2_chunk_boxes_nm(cell_id, cloud_path="minnie65_public"):
+    """nm boxes [lo, hi) of the graph chunks that hold a piece of the cell: one
+    per chunk with an L2 node of the root. Every voxel of the cell lies in one
+    of them (download_blocks' docstring has the argument), which is what lets
+    the masked download skip the other blocks and still be exact.
+
+    The graph layout - id bits, chunk size, offset, and whether chunks start at
+    that offset - is read from the chunkedgraph's segmentation_info, where
+    cloudvolume's graphene metadata reads it, never hard-coded. The L2 ids are
+    read from L2_CACHE before get_leaves is asked, and cached only once they
+    decode. The layout is NOT cached: every call asks the chunkedgraph for
+    segmentation_info, so with the chunkedgraph down even a cached cell raises
+    here and the client fetches every block (same output, slower).
+
+    No L2 node, or a node of another layer, raises: "I do not know where the
+    cell is" must not become "the cell is empty". The client turns any error
+    here into a full sweep.
+
+    Returns (n, 2, 3) int64.
+    """
+    from emimesh.download_blocks import chunk_boxes_nm, decode_chunk_positions
+
+    client = CAVEclient(cloud_path)
+    info = client.chunkedgraph.segmentation_info
+    graph = info["graph"]
+    layer_bits = int(graph.get("n_bits_for_layer_id", 8))
+    spatial_bits = int(graph["spatial_bit_masks"]["2"])
+
+    cached = Path(L2_CACHE) / f"{int(cell_id)}.npy"
+    if cached.exists():
+        ids = np.load(cached)
+        positions = decode_chunk_positions(ids, layer_bits, spatial_bits)
+    else:
+        ids = np.asarray(client.chunkedgraph.get_leaves(int(cell_id), stop_layer=2), dtype=np.uint64)
+        if len(ids) == 0:
+            raise ValueError(f"the chunkedgraph has no L2 node for root {int(cell_id)}")
+        positions = decode_chunk_positions(ids, layer_bits, spatial_bits)
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        np.save(cached, ids)
+
+    # base voxels of the graph: the segmentation's watershed mip (cv_mip)
+    base = info["scales"][int(graph.get("cv_mip", 0))]
+    offset = base["voxel_offset"] if info.get("chunks_start_at_voxel_offset", False) else (0, 0, 0)
+    # several L2 nodes of one root in one chunk (pieces not connected inside it) are one box
+    return chunk_boxes_nm(np.unique(positions, axis=0), graph["chunk_size"], offset, base["resolution"])
+
+
 def skeleton_bounding_box(cell_id, cloud_path="minnie65_public", padding_voxels=20,
                           vertices_voxels=None):
     """

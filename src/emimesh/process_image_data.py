@@ -67,19 +67,30 @@ def _gather(img, ix, iy, iz):
     return out
 
 
+def resample_indices(shape, resolution, dx):
+    """Per axis, the source index of every voxel of the isotropic dx grid,
+    mapping voxel centers to voxel centers. Separate from the gather so that
+    emimesh.process_slabs resamples a z-slab with the whole image's indices."""
+    scales = [dx / r for r in resolution]
+    new_dims = [max(1, round(n * r / dx)) for n, r in zip(shape, resolution)]
+    return [
+        np.clip(np.floor(s * np.arange(n) + 0.5 * s), 0, m - 1).astype(np.intp)
+        for s, n, m in zip(scales, new_dims, shape)
+    ]
+
+
+def gather_nearest(img, idx):
+    """img[ix][:, iy][:, :, iz], keeping img's memory order."""
+    if img.flags.f_contiguous and not img.flags.c_contiguous:
+        return _gather(img.T, *idx[::-1]).T
+    return _gather(img, *idx)
+
+
 def resample_nearest(img, resolution, dx):
     """Nearest-neighbour resampling of img onto an isotropic grid with spacing dx,
     mapping voxel centers to voxel centers (identical to scipy's affine_transform
     with order=0, mode="nearest")."""
-    scales = [dx / r for r in resolution]
-    new_dims = [max(1, round(n * r / dx)) for n, r in zip(img.shape, resolution)]
-    idx = [
-        np.clip(np.floor(s * np.arange(n) + 0.5 * s), 0, m - 1).astype(np.intp)
-        for s, n, m in zip(scales, new_dims, img.shape)
-    ]
-    if img.flags.f_contiguous and not img.flags.c_contiguous:
-        return _gather(img.T, *idx[::-1]).T
-    return _gather(img, *idx)
+    return gather_nearest(img, resample_indices(img.shape, resolution, dx))
 
 
 def process_image(
@@ -212,12 +223,7 @@ def process_image(
         combinedmap = {k: k for k, v in remapping.items() if v in left}
         combinedmap[0] = 0
         return imggrid, combinedmap, ids[cell_labels[order]].tolist(), cell_counts[order]
-    cell_labels = list(cell_labels[np.argsort(cell_counts)])
-    if 0 in cell_labels:
-        cell_labels.remove(0)
-
-    remapping2 = {0: 0}
-    remapping2.update({int(c): i + 2 for i, c in enumerate(cell_labels)})
+    cell_labels, remapping2, combinedmap = final_relabel(cell_labels, cell_counts, remapping)
     img = fastremap.remap(img, remapping2, in_place=True)
     img = fastremap.refit(img, value=max(remapping2.values()))
 
@@ -225,5 +231,20 @@ def process_image(
     if roi is not None:
         imggrid["roimask"] = np.array(roi).flatten(order="F")
 
-    combinedmap = {k: remapping2[v] for k, v in remapping.items() if v in remapping2.keys()}
     return imggrid, combinedmap, cell_labels, cell_counts
+
+
+def final_relabel(cell_labels, cell_counts, remapping):
+    """The default output labels, from fastremap.unique of the processed image
+    (labels ascending, counts) and the first remapping (input label -> 1..N):
+    cell_labels sorted by count without 0, remapping2 {0: 0, label: 2, 3, ...}
+    (1 is left for the ECS), and combinedmap input label -> output label of the
+    labels left. Shared with emimesh.process_slabs, so both paths label alike."""
+    cell_labels = list(cell_labels[np.argsort(cell_counts)])
+    if 0 in cell_labels:
+        cell_labels.remove(0)
+
+    remapping2 = {0: 0}
+    remapping2.update({int(c): i + 2 for i, c in enumerate(cell_labels)})
+    combinedmap = {k: remapping2[v] for k, v in remapping.items() if v in remapping2.keys()}
+    return cell_labels, remapping2, combinedmap

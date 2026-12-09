@@ -139,6 +139,84 @@ def download_webknossos(cloud_path, mip, pos, physical_size):
 MICRONS_POSITION_RESOLUTION = (4, 4, 40)
 
 
+def download_masked_blocks(
+    vol, mip, bbox, cell_ids, position_resolution, block_chunks, memmap_dir=None, keep_boxes_nm=None
+):
+    """The masked download of download_cloudvolume, one block at a time.
+
+    The box is converted to mip voxels ONCE, with the operation CloudVolume
+    applies to vol.download(bbox, coord_resolution=...) (mip_bbox), then
+    tiled on the volume's storage-chunk grid and fetched in mip voxels with
+    no coord_resolution - so its union is exactly the box the whole-box path
+    downloads.
+
+    keep_boxes_nm: {cell_id: (n, 2, 3) nm boxes of its L2 chunks}
+        (cave_query.l2_chunk_boxes_nm), or None for the full sweep. Each cell
+        is fetched only in the blocks meeting one of its boxes
+        (download_blocks.blocks_meeting_boxes) - exactly the same image.
+
+    Returns the label image: np.memmap over an unnamed file in memmap_dir, or
+    in memory without one.
+    """
+    import tempfile
+
+    from cloudvolume import Bbox
+
+    from emimesh.download_blocks import (
+        assemble,
+        block_grid,
+        blocks_meeting_boxes,
+        mip_bbox,
+    )
+
+    lo, hi = mip_bbox(bbox, position_resolution, vol.meta.resolution(mip))
+    edge = block_chunks * np.asarray(vol.meta.chunk_size(mip), dtype=np.int64)
+    blocks = block_grid(lo, hi, edge, offset=vol.meta.voxel_offset(mip))
+    shape = tuple(int(n) for n in hi - lo)
+    dtype = np.min_scalar_type(len(cell_ids))  # as combine_label_masks
+    if memmap_dir is None:
+        img = np.zeros(shape, dtype=dtype)
+    else:
+        # An UNNAMED file (O_TMPFILE or unlinked at creation on POSIX,
+        # delete-on-close on Windows), not a fixed <output>.mmap.tmp: every run
+        # gets storage of its own, so two runs on one shared raw cache entry
+        # cannot truncate each other's image, and nothing is left behind on any
+        # exit - SIGKILL and the OOM killer included. The mapping holds the file
+        # open after the handle closes. Mode w+ sizes it sparse; its pages are
+        # file-backed, reclaimable page cache - on disk, if memmap_dir is.
+        with tempfile.TemporaryFile(dir=memmap_dir) as f:
+            img = np.memmap(f, mode="w+", shape=shape, dtype=dtype)
+    print(
+        f"Downloading {len(cell_ids)} cell(s) in {len(blocks)} block(s) of edge "
+        f"{[int(n) for n in edge]} over mip-voxel box {[int(n) for n in lo]}-{[int(n) for n in hi]}"
+    )
+
+    def fetch(b_lo, b_hi, cell_id):
+        # [..., 0] drops the channel axis and nothing else: .squeeze() would
+        # also drop a 1-voxel-thick spatial axis of a clipped edge block
+        cutout = vol.download(Bbox(b_lo, b_hi), mip=mip, label=cell_id)
+        return np.asarray(cutout[..., 0], dtype=bool)
+
+    keep = None
+    if keep_boxes_nm is not None:
+        # a cell without boxes gets no entry, and assemble raises for it rather
+        # than guessing: the client passes boxes for every cell or none at all
+        keep = {
+            cell_id: blocks_meeting_boxes(
+                blocks,
+                keep_boxes_nm[cell_id],
+                vol.meta.resolution(mip),
+                edge,
+                vol.meta.voxel_offset(mip),
+            )
+            for cell_id in cell_ids
+            if cell_id in keep_boxes_nm
+        }
+    counts = assemble(blocks, cell_ids, fetch, img, origin=lo, keep=keep)
+    print(f"voxels per label: {counts}")
+    return img
+
+
 def download_cloudvolume(
     cloud_path,
     mip,
@@ -149,6 +227,9 @@ def download_cloudvolume(
     cell_id_bbox_surrounding=None,
     cell_ids_bbox_surrounding=None,
     dx=None,
+    block_chunks=None,
+    memmap_dir=None,
+    keep_boxes_nm=None,
 ):
     """
     Download the block of physical_size (nm) centered at pos, at mip.
@@ -173,6 +254,25 @@ def download_cloudvolume(
     cell_id_bbox_surrounding: the single-cell spelling of the same argument,
         taking (cell_id, bbox, surrounding) with one bare id. Kept so existing
         callers do not change.
+    block_chunks: masked download only.
+        None -> one whole-box mask per cell, as always
+        n    -> fetch each cell in blocks of n x n x n storage chunks (256^3 at
+                n = 4 on minnie65's 64^3 chunks) and keep one block mask alive at
+                a time. The same image, byte for byte; the peak drops from image +
+                one whole-box mask (~18.4 GB for the default pair at mip 4) to
+                image + one block.
+    memmap_dir: with block_chunks, back the image by an unnamed temporary file
+        in this directory (np.memmap) instead of anonymous memory, so it is
+        reclaimable page cache. Put it on disk, beside the output - a tmpfs
+        directory would hold the image in RAM after all. Nothing to clean up.
+    keep_boxes_nm: with block_chunks only.
+        None                       -> fetch every block for every cell
+        {cell_id: (n, 2, 3) array} -> nm boxes of each cell's chunkedgraph L2
+                                      chunks (cave_query.l2_chunk_boxes_nm).
+                                      Each cell is fetched only in the blocks
+                                      that meet one of them; the image is the
+                                      same, byte for byte (download_blocks'
+                                      docstring has the argument).
 
     Returns (img, resolution), or (img, resolution, origin) with return_origin.
     """
@@ -206,10 +306,25 @@ def download_cloudvolume(
     print(f"data resolution: {vol.resolution}")
     if cell_ids_bbox_surrounding is not None:
         cell_ids, bbox, surrounding = cell_ids_bbox_surrounding
+        if surrounding and block_chunks is not None:
+            raise ValueError(
+                "block_chunks applies to the masked download only: surrounding=True keeps "
+                "every cell in the box and downloads it whole. Drop one of the two."
+            )
+        if keep_boxes_nm is not None and block_chunks is None:
+            raise ValueError(
+                "keep_boxes_nm (skip_empty_blocks) needs block_chunks: skipping works on "
+                "blocks, and without block_chunks the download is one whole box per cell."
+            )
         if surrounding:  # keep every cell that falls in the box
             print(f"Downloading surrounding cells in the bounding box {bbox} for cell_ids {cell_ids}")
             img = vol.download(bbox, mip=mip, coord_resolution=position_resolution).squeeze()
             verify_cells_present(img, cell_ids)
+        elif block_chunks is not None:  # the named cells alone, block by block
+            img = download_masked_blocks(
+                vol, mip, bbox, cell_ids, position_resolution, int(block_chunks), memmap_dir,
+                keep_boxes_nm=keep_boxes_nm,
+            )
         else:  # keep the named cells alone, one masked download each
             def masked_downloads():
                 """Download lazily, so combine_label_masks holds one mask at a

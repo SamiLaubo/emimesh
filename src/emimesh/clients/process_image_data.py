@@ -7,6 +7,7 @@ import numpy as np
 import fastremap
 import yaml
 from emimesh.process_image_data import process_image
+from emimesh.process_slabs import process_image_slabs
 from emimesh.label_map import compose_label_map, load_label_map, translate_operation_labels
 
 def main():
@@ -20,23 +21,46 @@ def main():
     parser.add_argument("--ncells", help="number of cells", type=int, default=None)
     parser.add_argument("--label_map", help="sidecar mapping the raw image's labels back to MICrONS root ids", type=str, default=None)
     parser.add_argument('-o','--operation', nargs='+', action='append', help="operations to be performed on the segmented image")
+    parser.add_argument(
+        "--slab_size",
+        help="process in z-slabs of this many output voxels (bounded memory, identical "
+        "output); scratch memmaps go beside --output, which must not be on tmpfs",
+        type=int,
+        default=None,
+    )
 
     args = parser.parse_args()
     n_parallel = args.nworkers
     print(f"Using {n_parallel} workers...")
     start = time.time()
 
-    # read image file
-    imggrid = pv.read(args.infile)
+    if args.slab_size is not None:
+        if args.ncells is not None:
+            raise NotImplementedError("--ncells is not supported with --slab_size; run without --slab_size")
+        label_map = load_label_map(args.infile, args.label_map)
+        # the memmaps live beside the output, on its disk (see --slab_size)
+        scratch_dir = Path(args.output).parent
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        imggrid, combinedmap, cell_labels, cell_counts = process_image_slabs(
+            args.infile,
+            args.dx,
+            translate_operation_labels(args.operation, label_map),
+            args.slab_size,
+            num_threads=args.nworkers,
+            scratch_dir=scratch_dir,
+        )
+    else:
+        # read image file
+        imggrid = pv.read(args.infile)
 
-    label_map = load_label_map(args.infile, args.label_map)
+        label_map = load_label_map(args.infile, args.label_map)
 
-    imggrid, combinedmap, cell_labels, cell_counts = process_image(imggrid,
-                                                                   dx=args.dx,
-                                           operations=translate_operation_labels(args.operation, label_map),
-                                           ncells=args.ncells,
-                                           num_threads=args.nworkers)
-    
+        imggrid, combinedmap, cell_labels, cell_counts = process_image(imggrid,
+                                                                       dx=args.dx,
+                                               operations=translate_operation_labels(args.operation, label_map),
+                                               ncells=args.ncells,
+                                               num_threads=args.nworkers)
+
     mesh_statistics = dict()
     mesh_statistics["cell_labels"] = cell_labels
     mesh_statistics["cell_counts"] = cell_counts
