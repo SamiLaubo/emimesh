@@ -1,8 +1,10 @@
 import argparse
 from pathlib import Path
+import yaml
 from imagemesh.image import np2pv
-from emimesh.download_data import download_webknossos, download_cloudvolume
+from emimesh.download_data import download_webknossos, download_cloudvolume, label_map_for
 from emimesh.cave_query import get_cell_info, get_cell_pair_info
+from emimesh.label_map import label_map_path
 
 
 def parse_cell_selection(cell_idx, cell_idxs, cell_ids):
@@ -51,7 +53,15 @@ def build_parser():
         type=str,
         default="precomputed://gs://iarpa_microns/minnie/minnie65/seg",
     )
-    parser.add_argument("--mip", help="resolution (0 is highest)", type=int, default=0)
+    parser.add_argument("--mip", help="resolution (0 is highest), or 'auto' to take the "
+                                      "coarsest mip that still resolves --dx",
+                        type=str, default="0")
+    parser.add_argument("--dx", help="the isotropic voxel size (nm) the processing step "
+                                     "will resample to. Only used to choose the mip when "
+                                     "--mip auto; this is NOT emi-process-image-data's "
+                                     "--dx, which does the resampling. The Snakefile "
+                                     "passes both from processing.dx so they agree.",
+                        type=float, default=None)
     parser.add_argument(
         "--position",
         help="point position in x-y-z integer pixel position \
@@ -183,14 +193,23 @@ def main():
                 **pair_kwargs,
             )
 
+        surrounding = args.cell_keep_surrounding.lower() == "true"
         img, res = download_cloudvolume(
             args.cloudpath,
             args.mip,
             None,
             None,
             position_resolution=position_resolution,
-            cell_ids_bbox_surrounding=(cell_ids, bbox, args.cell_keep_surrounding.lower() == "true"),
+            cell_ids_bbox_surrounding=(cell_ids, bbox, surrounding),
+            dx=args.dx,
         )
+        # Written for EVERY run of this path, single cell as much as pair: the
+        # masked download labels voxels 1..N, and without the sidecar
+        # post_process_labeling would look those up against pt_root_id and
+        # call every cell "unknown" without erroring. The surrounding download
+        # does not mask, so its image already holds root ids and the empty map
+        # says exactly that.
+        label_map = {} if surrounding else label_map_for(cell_ids)
 
     else:
         position = args.position.split("-")
@@ -201,17 +220,27 @@ def main():
 
         try:
             img,res = download_cloudvolume(
-                args.cloudpath, args.mip, position, size, position_resolution=position_resolution
+                args.cloudpath, args.mip, position, size,
+                position_resolution=position_resolution, dx=args.dx
             )
         except:
             img,res = download_webknossos(args.cloudpath, args.mip, position, size)
-
+        # no masking on this path: the block keeps whatever ids it contains,
+        # so there is nothing to map back. The empty map says so, and is
+        # written anyway to keep the sidecar an unconditional Snakemake output
+        label_map = {}
 
     print(res)
 
     data = np2pv(img, res)
     Path(args.output).parent.mkdir(exist_ok=True, parents=True)
     data.save(args.output)
+
+    # plain ints, never numpy scalars: root ids are ~8.6e17 and a float
+    # round-trip through YAML would silently corrupt them
+    path = label_map_path(args.output)
+    path.write_text(yaml.safe_dump({int(k): int(v) for k, v in label_map.items()}))
+    print(f"label map: {path}")
 
 
 if __name__ == "__main__":

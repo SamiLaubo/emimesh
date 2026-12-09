@@ -1,12 +1,27 @@
 import numpy as np
 
+from emimesh.mip_select import coarsest_mip_for_dx
+
 __all__ = [
     "download_webknossos",
     "download_cloudvolume",
     "remap_cloudvolume",
     "combine_label_masks",
+    "label_map_for",
     "verify_cells_present",
 ]
+
+
+def label_map_for(cell_ids):
+    """{label: root_id} for the labels combine_label_masks assigns: 1..N in
+    the order of cell_ids.
+
+    One definition, two readers: combine_label_masks returns it, and
+    clients/download_data.py writes the same thing to the sidecar without
+    having to reach into the image. Changing the labelling convention here
+    changes both.
+    """
+    return {i: int(cell_id) for i, cell_id in enumerate(cell_ids, start=1)}
 
 
 def verify_cells_present(img, cell_ids):
@@ -29,16 +44,47 @@ def verify_cells_present(img, cell_ids):
 
 
 def combine_label_masks(masks, cell_ids):
-    """One label image out of one binary mask per cell, each scaled to its id.
+    """One label image out of one binary mask per cell, plus the id sidecar.
 
-    Downstream code expects the usual label image (0 = background, cell ids
-    elsewhere), so a pair looks exactly like a two-cell crop of the dense
-    volume. An empty mask means the cell is not in the box at all, and masks
-    that overlap mean the segmentation is inconsistent - both raise rather
-    than quietly dropping or overwriting a cell.
+    The labels are small sequential ints (1..N, 0 = background), NOT the root
+    ids: a pair box is ~6.6e9 voxels at mip 4, where uint64 labels cost 52 GB
+    to carry two bits of information that process_image discards immediately
+    anyway (it remaps to sequential ints as its first act). The root ids come
+    back out of the returned label_map, which clients/download_data.py writes
+    beside the image and clients/process_image_data.py composes back into
+    imagestatistic.yml - see emimesh.label_map.
+
+    masks: any iterable of boolean arrays, in the order of cell_ids, consumed
+        ONE AT A TIME. The caller passes a generator that downloads lazily, so
+        only one mask and the output are ever in memory; a list would hold
+        every mask alive and give back most of what the dtype saves.
+    cell_ids: the MICrONS root ids, in the same order.
+
+    An empty mask means the cell is not in the box at all, and masks that
+    overlap mean the segmentation is inconsistent - both raise rather than
+    quietly dropping or overwriting a cell.
+
+    Returns (img, {label: root_id}).
     """
-    img = np.zeros(masks[0].shape, dtype=np.uint64)
-    for mask, cell_id in zip(masks, cell_ids):
+    if not cell_ids:
+        raise ValueError("no cell_ids: nothing to combine.")
+
+    # NOT `for mask, cell_id in zip(masks, cell_ids)`. zip holds its previous
+    # result while it calls next() for the following one, and so does any loop
+    # variable that is rebound rather than deleted - either way the previous
+    # full-box mask is still alive while the next one is being allocated, which
+    # at 6.6 GB a mask gives back most of what the small dtype saves. The
+    # explicit iterator plus `del mask` is what makes it one at a time.
+    it = iter(masks)
+    img = None
+    n_masks = 0
+    for label, cell_id in enumerate(cell_ids, start=1):
+        mask = next(it, None)
+        if mask is None:
+            break
+        n_masks += 1
+        if img is None:  # allocated from the first mask: the shape is not known before
+            img = np.zeros(mask.shape, dtype=np.min_scalar_type(len(cell_ids)))
         if not np.any(mask):
             raise ValueError(
                 f"Downloaded image does not contain cell_id {cell_id}! "
@@ -49,8 +95,14 @@ def combine_label_masks(masks, cell_ids):
                 f"Cell {cell_id} overlaps a cell already placed in the image. "
                 f"Two labels cannot own the same voxel."
             )
-        img[mask] = np.uint64(cell_id)
-    return img
+        img[mask] = label
+        del mask  # before the next next(), or it outlives the allocation
+
+    if n_masks != len(cell_ids) or next(it, None) is not None:
+        raise ValueError(
+            f"got {n_masks} mask(s) for {len(cell_ids)} cell_ids: one mask per cell."
+        )
+    return img, label_map_for(cell_ids)
 
 
 def remap_cloudvolume(arr, remapping=None, in_place=True):
@@ -96,6 +148,7 @@ def download_cloudvolume(
     return_origin=False,
     cell_id_bbox_surrounding=None,
     cell_ids_bbox_surrounding=None,
+    dx=None,
 ):
     """
     Download the block of physical_size (nm) centered at pos, at mip.
@@ -131,6 +184,21 @@ def download_cloudvolume(
         cell_id, bbox, surrounding = cell_id_bbox_surrounding
         cell_ids_bbox_surrounding = ([cell_id], bbox, surrounding)
     from cloudvolume import Bbox, CloudVolume
+
+    if isinstance(mip, str) and mip.strip().lower() == "auto":
+        if dx is None:
+            raise ValueError(
+                "mip='auto' needs dx: it picks the coarsest mip that still resolves the "
+                "voxel size processing will resample to. Pass --dx, or name a mip."
+            )
+        probe = CloudVolume(cloud_path, use_https=True)
+        mip_resolutions = {m: list(probe.mip_resolution(m)) for m in probe.available_mips}
+        mip = coarsest_mip_for_dx(mip_resolutions, dx)
+        # which mip served a run is provenance, not chatter
+        print(f"mip auto -> {mip} ({mip_resolutions[mip]} nm) for dx {dx} nm")
+    else:
+        mip = int(mip)
+
     vol = CloudVolume(
         cloud_path, use_https=True, parallel=8, progress=False, mip=mip, cache=True, bounded=True, fill_missing=True
     )
@@ -143,14 +211,24 @@ def download_cloudvolume(
             img = vol.download(bbox, mip=mip, coord_resolution=position_resolution).squeeze()
             verify_cells_present(img, cell_ids)
         else:  # keep the named cells alone, one masked download each
-            masks = []
-            for cell_id in cell_ids:
-                print(f"Downloading binary for cell_id {cell_id} in the bounding box {bbox}")
-                mask = vol.download(
-                    bbox, mip=mip, label=cell_id, coord_resolution=position_resolution
-                ).squeeze()
-                masks.append(np.asarray(mask, dtype=bool))
-            img = combine_label_masks(masks, cell_ids)
+            def masked_downloads():
+                """Download lazily, so combine_label_masks holds one mask at a
+                time. Collecting them in a list first would keep every
+                full-box mask alive at once - 6.6 GB each for a 300 um pair at
+                mip 4 - and give back most of what the small dtype saves."""
+                for cell_id in cell_ids:
+                    print(f"Downloading binary for cell_id {cell_id} in the bounding box {bbox}")
+                    # yielded straight out, never bound to a local: a suspended
+                    # generator frame keeps its locals alive, so a name here
+                    # would hold the previous mask across the next download
+                    yield np.asarray(
+                        vol.download(
+                            bbox, mip=mip, label=cell_id, coord_resolution=position_resolution
+                        ).squeeze(),
+                        dtype=bool,
+                    )
+
+            img, _ = combine_label_masks(masked_downloads(), cell_ids)
         if return_origin:
             origin = np.asarray(bbox.minpt, dtype=np.float64) * np.asarray(position_resolution, np.float64)
             return img, vol.resolution, origin

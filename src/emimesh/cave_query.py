@@ -163,16 +163,44 @@ def filter_df_by_proofread_cells(df, proofread_status=["axon_fully_extended"], c
 
     return df[mask].reset_index(drop=True)
     
+# One skeleton per cell per machine, in NANOMETRES. Same files, same units and
+# same directory that scripts/find_neuron_pairs.py already writes while ranking
+# pairs, so ranking a pair and then downloading it costs one CAVE query, not
+# two. Relative, like .cache/filtered_cell_table.pickle above: both resolve
+# against the directory snakemake runs in.
+#
+# Stale entries are NOT detected. A cell whose segmentation has been re-proofread
+# keeps the skeleton it was first queried with; delete the file (or the whole
+# directory) when the segmentation moves on.
+SKELETON_CACHE = ".cache/skeletons"
+
+
 def skeleton_vertices_voxels(cell_id, cloud_path="minnie65_public"):
     """The cell's skeleton vertices in viewer voxels, (4,4,40) nm.
 
     Split out of skeleton_bounding_box so the pair path can measure how much of
     a skeleton the bounding box clips away without downloading it a second time.
+
+    Reads SKELETON_CACHE before querying CAVE. That is what lets a download run
+    while the skeleton service is down, which it was on 2026-12-09: materialize
+    returned 503, so skeletoncache's own CAVEclient could not resolve a version
+    and every get_skeleton returned 500.
     """
+    cached = Path(SKELETON_CACHE) / f"{int(cell_id)}.npy"
+
     client = CAVEclient(cloud_path)
-    skel_dict = client.skeleton.get_skeleton(cell_id, output_format='dict')
+    # Needed on both paths, and served by `info`, which is a different service
+    # from the two that fail together above.
     resolution = np.array(client.info.viewer_resolution())
-    return np.asarray(skel_dict["vertices"]) / resolution
+
+    if cached.exists():
+        return np.load(cached) / resolution
+
+    skel_dict = client.skeleton.get_skeleton(cell_id, output_format='dict')
+    vertices_nm = np.asarray(skel_dict["vertices"])
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    np.save(cached, vertices_nm)
+    return vertices_nm / resolution
 
 
 def skeleton_bounding_box(cell_id, cloud_path="minnie65_public", padding_voxels=20,

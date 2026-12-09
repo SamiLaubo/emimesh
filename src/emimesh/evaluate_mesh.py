@@ -4,8 +4,22 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 
 lstr = "label"
-# ecs_id = 1
-ecs_id = 0
+# The extracellular space is label 1, not 0. Surface nets (see `use surface
+# nets` / the imagemesh migration) emit boundary_labels as pairs: on the two-cell
+# pair mesh they are [1,0] for the box exterior, [1,2] and [1,3] for the two
+# membranes. So 0 means "outside the meshed volume" and 1 is the ECS; the tet
+# mesh carries no label 0 at all.
+#
+# With ecs_id = 0 this found no ECS, counted the extracellular bulk as a third
+# cell, and reported nfacets_membrane 0 - i.e. every mesh built since that
+# migration looked membrane-less. The same mesh at ecs_id = 1 gives 438 membrane
+# facets, 16107 ECS tets and 733 intracellular.
+#
+# Meshes built BEFORE the surface-nets migration do use 0 (results/cells_cube_*,
+# results/cells/, fix_labeling/test_1 - all have ntets_ecs > 0 under the old
+# constant). Re-evaluating those with this file now mislabels them. Accepted
+# deliberately: current meshes are the ones that matter.
+ecs_id = 1
 
 
 def compute_local_width(mesh, ecs_id, cell_ids):

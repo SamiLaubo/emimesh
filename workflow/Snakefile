@@ -1,5 +1,8 @@
 import os
 import yaml
+# emimesh is pip install -e'd into the environment snakemake itself runs in
+# (see .devcontainer/container.md), so this resolves at parse time.
+from emimesh.raw_cache import raw_cache_key
 conda_env = "envs/environment.yml"
 
 if len(config)==0:
@@ -8,13 +11,44 @@ if len(config)==0:
     
 name = config["name"]
 
-raw_dir = "results/{name}/raw/"
+# The raw volume is addressed by what determines it, not by the config's name,
+# so a dx or operation sweep over one cell downloads once instead of once per
+# point. Measured: 12 of the 14 configs under
+# results/single_neuron_processing/results/ hold a byte-identical raw.vti.
+# Deleting results/_raw_cache/ is always safe and costs only a redownload.
+raw_dir = "results/_raw_cache/" + raw_cache_key(
+    config["raw"], dx=config.get("processing", {}).get("dx")
+) + "/"
 processed_dir = "results/{name}/processed/"
 surf_dir = "results/{name}/surfaces/"
 mesh_dir = "results/{name}/meshes/"
 
+# Which configs have used this cache entry. Recorded here, at parse time, and
+# NOT inside downloadImageData's shell: on a cache hit - the whole point of the
+# cache - that rule never fires, so a line written there would record only the
+# config that happened to download first.
+origin_file = os.path.join(raw_dir, "origin.txt")
+os.makedirs(raw_dir, exist_ok=True)
+if not os.path.exists(origin_file) or name not in open(origin_file).read().split():
+    with open(origin_file, "a") as _f:
+        _f.write(name + "\n")
+
 cleanup = config.get("cleanup", False)
-raw_data_path = temp(raw_dir + "raw.vti") if cleanup else raw_dir + "raw.vti"
+# `cleanup: true` currently does NOTHING, and did nothing before this change
+# either. It used to wrap the raw volume in temp(), which is no longer correct:
+# raw_dir is now a shared cache entry, and letting one config delete a volume
+# another still needs is worse than keeping it - Snakemake sees one config per
+# invocation, so no DAG knows about the other references. The other candidate,
+# processed_data_path, is assigned twice below and the second assignment
+# discards its temp(), which is pre-existing and left alone here. Deleting
+# results/_raw_cache/ by hand is the way to reclaim the space, and is safe.
+raw_data_path = raw_dir + "raw.vti"
+# The masked download labels voxels 1..N rather than by root id, and writes the
+# ids beside the image; processImageData composes them back so that
+# imagestatistic.yml's "mapping" stays keyed by root id and labelMesh keeps
+# working. Written on every path - the --position path has nothing to map and
+# writes an empty one, which composes to a no-op - so this stays unconditional.
+label_map_path = raw_dir + "raw_label_map.yml"
 processed_data_path = temp(processed_dir + "processed.vti") if cleanup else processed_dir + "processed.vti"
 
 processed_data_path = processed_dir + "processed.vti"
@@ -66,11 +100,18 @@ rule all:
 
 rule downloadImageData:
     output:
-        rawdata=raw_data_path
+        rawdata=raw_data_path,
+        labelmap=label_map_path
     conda:
         conda_env
     params:
-        options=dict_to_optionsstring(config["raw"])
+        # `mip: auto` picks the coarsest mip that still resolves dx, so the
+        # download stops fetching resolution the resampling throws away. dx
+        # lives under processing:, so it has to be handed over explicitly.
+        options=dict_to_optionsstring(config["raw"]) + (
+            f" --dx {config['processing']['dx']}"
+            if str(config["raw"].get("mip", "")).strip().lower() == "auto" else ""
+        )
     shell:
         """
         emi-download-data \
@@ -80,7 +121,8 @@ rule downloadImageData:
 
 rule processImageData:
     input:
-        rawdata=raw_data_path
+        rawdata=raw_data_path,
+        labelmap=label_map_path
     output:
         imagestatistic,
         outfile=processed_data_path,
@@ -94,6 +136,7 @@ rule processImageData:
     shell:
         """
         emi-process-image-data --infile {input.rawdata} \
+        --label_map {input.labelmap} \
         {params.options} \
         --output {output.outfile} \
         --nworkers {resources.ntasks}

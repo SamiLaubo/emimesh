@@ -12,22 +12,25 @@ from emimesh.download_data import combine_label_masks, verify_cells_present
 PAIR = [864691135489403194, 864691136147292311]
 
 
-def test_masks_become_their_own_ids():
-    """Each mask gets its own id and the extracellular space stays 0, so the
-    result is the label image the rest of the pipeline already reads."""
+def test_masks_become_their_own_labels():
+    """Each mask gets its own label and the extracellular space stays 0. The
+    labels are small sequential ints, not root ids - the ids travel in the
+    returned sidecar instead (see test_label_sidecar.py)."""
     a = np.zeros((4, 4, 4), bool)
     a[0:1] = True
     b = np.zeros((4, 4, 4), bool)
     b[3:4] = True
-    img = combine_label_masks([a, b], PAIR)
-    assert img.dtype == np.uint64
-    assert set(np.unique(img).tolist()) == {0, *PAIR}
+    img, label_map = combine_label_masks([a, b], PAIR)
+    assert set(np.unique(img).tolist()) == {0, 1, 2}
+    assert label_map == {1: PAIR[0], 2: PAIR[1]}
 
 
 def test_ids_survive_exactly():
-    """Review Focus 2: 8.6e17 must not drift through the dtype."""
+    """Review Focus 2: 8.6e17 must not drift. It now rides in the sidecar
+    rather than in the voxels, so that is where to check it."""
     a = np.ones((2, 2, 2), bool)
-    assert int(combine_label_masks([a], [PAIR[0]])[0, 0, 0]) == PAIR[0]
+    img, label_map = combine_label_masks([a], [PAIR[0]])
+    assert label_map[int(img[0, 0, 0])] == PAIR[0]
 
 
 def test_overlapping_masks_raise():

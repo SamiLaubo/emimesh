@@ -2,6 +2,12 @@ name: emimesh
 channels:
   - conda-forge
 dependencies:
+  # Pinned. Unpinned, a fresh solve takes whatever python conda-forge leads
+  # with: on 2026-12-09 that was 3.15, where posix_ipc (a cloud-volume
+  # dependency) fails to build and pytetwild ships no wheel - i.e. the download
+  # and meshing steps both die, while everything else resolves fine and the env
+  # looks healthy. Raise this only after checking those two have wheels.
+  - python=3.13
   - matplotlib
   - pyvista
   - scikit-image
