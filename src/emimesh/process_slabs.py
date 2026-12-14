@@ -4,12 +4,24 @@ in memory, in z-slabs, with output identical to the whole-volume run.
 z-slabs, not 3D blocks: VTK cell data is x-fastest (Fortran order), so a
 z-slab is one contiguous range both in the VTI (vtkXMLImageDataReader reads a
 sub-extent without decoding the rest) and in an F-order memmap.
+
+Parallel slabs (workers > 1): every stage maps its slabs over a pool of worker
+processes. A slab writes only its own z range of the output and only reads the
+source, so the result does not depend on the order the slabs finish in. The
+workers start from a forkserver, not fork: a fork of a process that has run a
+numba parallel kernel hangs under the GNU OpenMP threading layer, which a conda
+numba may pick. So the workers cannot inherit the memmaps; they are named files
+in the scratch dir, which the workers reopen by path.
 """
 
+import math
+import multiprocessing
 import numbers
 import os
 import tempfile
 import time
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
 
 import cc3d
 import fastremap
@@ -40,6 +52,15 @@ SLAB_OPS = {
     "smooth": {"iterations", "radius"},
 }
 
+# Rough multiples of a window's bytes that one slab holds at its peak, for the
+# memory estimate only (slab_memory_estimate). Not measured per kernel: check
+# max_rss of a run before trusting a budget close to the node's memory.
+#   raw read: the read, the remap's copy and the refit's copy
+#   local ops: the window copy, an op's output and nbmorph's temporaries
+#   components: the slab, its out copy and cc3d's int64 labels (8 B per voxel)
+RAW_WINDOW_FACTOR = 3
+LOCAL_WINDOW_FACTOR = 4
+
 
 def _reader(path):
     r = vtk.vtkXMLImageDataReader()
@@ -63,7 +84,9 @@ def read_vti_slab(path, z0, z1):
     (nx, ny, z1 - z0), Fortran order."""
     r = _reader(path)
     we = _whole_extent(r)
-    assert 0 <= z0 < z1 <= we[5] - we[4], f"slab {z0}:{z1} outside the image's {we[5] - we[4]} cells in z"
+    assert 0 <= z0 < z1 <= we[5] - we[4], (
+        f"slab {z0}:{z1} outside the image's {we[5] - we[4]} cells in z"
+    )
     # point extent [z0, z1] holds the cells z0 .. z1 - 1
     r.UpdateExtent((we[0], we[1], we[2], we[3], we[4] + z0, we[4] + z1))
     a = vtk_to_numpy(r.GetOutput().GetCellData().GetArray("data"))
@@ -108,10 +131,14 @@ def _fs_type(path, mounts="/proc/self/mounts"):
     return fs
 
 
-def scratch_memmap(shape, dtype, scratch_dir=None):
-    """A zeroed F-order memmap over an unnamed temporary file in scratch_dir: no
-    name to collide or to leave behind, and the space is freed when the last
-    reference goes.
+def scratch_memmap(shape, dtype, scratch_dir=None, named=False):
+    """A zeroed F-order memmap over a temporary file in scratch_dir.
+
+    named=False: an unnamed file, with no name to collide or to leave behind;
+    the space is freed when the last reference goes.
+    named=True: a file .emimesh_slab_*.raw that worker processes can reopen by
+    path (m.filename). The caller removes it (os.unlink); the memmap stays valid
+    after that, and the space is freed when the last mapping goes.
 
     Refuses tmpfs/ramfs: there the pages are RAM that cannot be reclaimed, so the
     memory bound slab mode exists for would be gone without a sign. The disk space
@@ -126,20 +153,88 @@ def scratch_memmap(shape, dtype, scratch_dir=None):
             "output (--output) to a disk-backed directory, or pass scratch_dir."
         )
     nbytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
-    with tempfile.TemporaryFile(dir=scratch_dir) as f:
+    if not named:
+        with tempfile.TemporaryFile(dir=scratch_dir) as f:
+            if hasattr(os, "posix_fallocate") and nbytes:
+                os.posix_fallocate(f.fileno(), 0, nbytes)
+            return np.memmap(f, mode="w+", shape=tuple(shape), dtype=dtype, order="F")
+    fd, path = tempfile.mkstemp(prefix=".emimesh_slab_", suffix=".raw", dir=scratch_dir)
+    try:
         if hasattr(os, "posix_fallocate") and nbytes:
-            os.posix_fallocate(f.fileno(), 0, nbytes)
-        return np.memmap(f, mode="w+", shape=tuple(shape), dtype=dtype, order="F")
+            os.posix_fallocate(fd, 0, nbytes)
+        return np.memmap(path, mode="w+", shape=tuple(shape), dtype=dtype, order="F")
+    except BaseException:
+        os.unlink(path)
+        raise
+    finally:
+        os.close(fd)
 
 
-def _unique_over(slabs):
-    """fastremap.unique(whole, return_counts=True) from the slabs of the whole:
-    labels ascending in the image's dtype, counts summed as uint64."""
+############################################################################################
+### Worker pool: memmaps passed by path, results consumed in slab order
+############################################################################################
+
+
+def _desc(m):
+    """What a worker needs to reopen the memmap m: (path, shape, dtype)."""
+    if not (isinstance(m, np.memmap) and m.filename):
+        raise TypeError(
+            "parallel slabs need src and dst as named memmaps (scratch_memmap(..., named=True)): "
+            "worker processes reopen them by path"
+        )
+    return (m.filename, m.shape, m.dtype.str)
+
+
+def _open(desc, mode):
+    """mode "r" opens copy-on-write ("c"): cc3d takes only writable buffers, and a
+    write stays private to the worker instead of reaching the source file."""
+    path, shape, dtype = desc
+    return np.memmap(path, dtype=dtype, mode="c" if mode == "r" else mode, shape=shape, order="F")
+
+
+def _init_worker(num_threads):
+    numba.set_num_threads(min(num_threads, numba.config.NUMBA_NUM_THREADS))
+
+
+def slab_pool(workers, num_threads):
+    """A pool of `workers` processes with num_threads numba threads each, or None
+    for workers == 1 (the serial code path)."""
+    if workers == 1:
+        return None
+    return ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=multiprocessing.get_context("forkserver"),
+        initializer=_init_worker,
+        initargs=(num_threads,),
+    )
+
+
+def _imap(pool, fn, args):
+    """fn(*a) for a in args on the pool, yielded in order. At most 2 x workers
+    tasks are submitted ahead of the one being consumed, so the results waiting
+    in the parent (removeislands' faces: 2 slices per slab) stay bounded."""
+    window = 2 * pool._max_workers
+    pending = deque()
+    for a in args:
+        pending.append(pool.submit(fn, *a))
+        if len(pending) >= window:
+            yield pending.popleft().result()
+    while pending:
+        yield pending.popleft().result()
+
+
+############################################################################################
+### Stages
+############################################################################################
+
+
+def _merge_counts(pairs):
+    """fastremap.unique(whole, return_counts=True) from (labels, counts) of the
+    slabs of the whole: labels ascending in the image's dtype, counts summed as uint64."""
     L, C = [], []
-    for s in slabs:
-        l, c = fastremap.unique(s, return_counts=True)
-        L.append(l)
-        C.append(c.astype(np.uint64))
+    for lab, cnt in pairs:
+        L.append(lab)
+        C.append(cnt.astype(np.uint64))
     L, C = np.concatenate(L), np.concatenate(C)
     labels = np.unique(L)
     counts = np.zeros(len(labels), np.uint64)
@@ -147,36 +242,69 @@ def _unique_over(slabs):
     return labels, counts
 
 
-def label_counts(path, slab):
+def _unique_over(slabs):
+    return _merge_counts(fastremap.unique(s, return_counts=True) for s in slabs)
+
+
+def _unique_vti_slab(path, z0, z1):
+    return fastremap.unique(read_vti_slab(path, z0, z1), return_counts=True)
+
+
+def _unique_memmap_slab(src, k0, k1):
+    return fastremap.unique(np.asarray(_open(src, "r")[:, :, k0:k1]), return_counts=True)
+
+
+def label_counts(path, slab, pool=None):
     """fastremap.unique(whole image, return_counts=True), streamed over z-slabs
     of `slab` raw cells. Counts are uint64, as fastremap returns them."""
     dims, _, _ = vti_info(path)
-    return _unique_over(read_vti_slab(path, z0, z1) for z0, z1 in slab_ranges(dims[2], slab))
+    ranges = slab_ranges(dims[2], slab)
+    if pool is None:
+        return _unique_over(read_vti_slab(path, z0, z1) for z0, z1 in ranges)
+    return _merge_counts(_imap(pool, _unique_vti_slab, [(path, z0, z1) for z0, z1 in ranges]))
 
 
-def resample_slabs(path, remapping, n_labels, dx, slab, dst_factory):
+def _resample_one(path, remapping, n_labels, ix, iy, iz):
+    """One output slab: the raw cells its voxels sample (the z indices of
+    resample_indices are non-decreasing, so one contiguous range), remapped and
+    refit before the gather, in the whole path's order, so the dtype quirks of
+    fastremap.refit are the same."""
+    z_lo = int(iz[0])
+    s = read_vti_slab(path, z_lo, int(iz[-1]) + 1)
+    s = fastremap.remap(s, remapping)
+    s = fastremap.refit(s, value=n_labels)
+    return gather_nearest(s, [ix, iy, iz - z_lo])
+
+
+def _resample_slab(path, remapping, n_labels, ix, iy, iz, dst, k0, k1):
+    _open(dst, "r+")[:, :, k0:k1] = _resample_one(path, remapping, n_labels, ix, iy, iz)
+
+
+def resample_slabs(path, remapping, n_labels, dx, slab, dst_factory, pool=None):
     """process_image's remap, refit and resample_nearest, per z-slab of `slab`
-    output voxels, into dst_factory(shape, dtype).
-
-    Each slab reads only the raw cells its voxels sample: the z indices of
-    resample_indices are non-decreasing, so that is one contiguous range. Remap
-    and refit come before the gather, in the whole path's order, so the dtype
-    quirks of fastremap.refit are the same.
-    """
-    dims, spacing, _ = vti_info(path)
+    output voxels, into dst_factory(shape, dtype)."""
+    dims, spacing, raw_dtype = vti_info(path)
     idx = resample_indices(dims, spacing, dx)
     shape = tuple(len(i) for i in idx)
-    dst = None
-    for k0, k1 in slab_ranges(shape[2], slab):
-        iz = idx[2][k0:k1]
-        z_lo = int(iz[0])
-        s = read_vti_slab(path, z_lo, int(iz[-1]) + 1)
-        s = fastremap.remap(s, remapping)
-        s = fastremap.refit(s, value=n_labels)
-        out = gather_nearest(s, [idx[0], idx[1], iz - z_lo])
-        if dst is None:
-            dst = dst_factory(shape, out.dtype)
-        dst[:, :, k0:k1] = out
+    ranges = slab_ranges(shape[2], slab)
+    if pool is None:
+        dst = None
+        for k0, k1 in ranges:
+            out = _resample_one(path, remapping, n_labels, idx[0], idx[1], idx[2][k0:k1])
+            if dst is None:
+                dst = dst_factory(shape, out.dtype)
+            dst[:, :, k0:k1] = out
+        return dst
+    # remap keeps the raw dtype and refit(value=n) depends only on the dtype's kind
+    # and n, so every slab's dtype is known before the first is read
+    dtype = fastremap.refit(np.zeros(1, raw_dtype), value=n_labels).dtype
+    dst = dst_factory(shape, dtype)
+    args = [
+        (path, remapping, n_labels, idx[0], idx[1], idx[2][k0:k1], _desc(dst), k0, k1)
+        for k0, k1 in ranges
+    ]
+    for _ in _imap(pool, _resample_slab, args):
+        pass
     return dst
 
 
@@ -191,7 +319,45 @@ def _components(s):
     return cc, N, np.bincount(cc.ravel(order="K"), minlength=N + 1)[1:]
 
 
-def remove_islands_slabs(src, dst, minsize, slab):
+def _faces_one(s):
+    """Pass A of one slab: (N, sizes, first-face labels, first-face components,
+    last-face labels, last-face components)."""
+    cc, N, size = _components(s)
+    return (
+        N,
+        size,
+        np.array(s[:, :, 0]),
+        np.array(cc[:, :, 0]),
+        np.array(s[:, :, -1]),
+        np.array(cc[:, :, -1]),
+    )
+
+
+def _faces_slab(src, k0, k1):
+    return _faces_one(np.asarray(_open(src, "r")[:, :, k0:k1]))
+
+
+def _dust_one(s, k0, k1, N, size, small_slab):
+    """Pass B of one slab: its components again, checked against pass A, with the
+    small pieces (small_slab[i - 1] for component i) zeroed."""
+    cc, N2, size2 = _components(s)
+    if N2 != N or not np.array_equal(size2, size):
+        raise RuntimeError(
+            f"removeislands: relabel mismatch in slab {k0}:{k1} "
+            f"({N} components in pass A, {N2} in pass B, or different sizes)"
+        )
+    drop = np.concatenate([[False], small_slab])
+    out = s.copy(order="F")
+    out[drop[cc]] = 0
+    return out
+
+
+def _dust_slab(src, dst, k0, k1, N, size, small_slab):
+    s = np.asarray(_open(src, "r")[:, :, k0:k1])
+    _open(dst, "r+")[:, :, k0:k1] = _dust_one(s, k0, k1, N, size, small_slab)
+
+
+def remove_islands_slabs(src, dst, minsize, slab, pool=None):
     """cc3d.dust(src, threshold=minsize, connectivity=6) into dst, per z-slab;
     src is never written.
 
@@ -199,7 +365,9 @@ def remove_islands_slabs(src, dst, minsize, slab):
       pass A: per slab, the components and their sizes; slab s's component i is
               graph node off_s + i - 1. With 6-connectivity two slabs meet only
               through face pairs (x, y, k1 - 1) ~ (x, y, k1); the same nonzero
-              label on both sides is the same piece: an edge.
+              label on both sides is the same piece: an edge. Each slab returns
+              its two faces, so the slabs are independent and the edges are
+              built in slab order as the results come in.
       join:   connected components of that graph; a piece's size is the sum of
               its nodes' sizes, and it is small if size < minsize (dust's strict
               <: a piece of exactly minsize stays).
@@ -207,24 +375,30 @@ def remove_islands_slabs(src, dst, minsize, slab):
               (storing pass A's would cost 4 B per voxel), small ones zeroed.
     """
     ranges = slab_ranges(src.shape[2], slab)
+    if pool is None:
+        faces = (_faces_one(np.asarray(src[:, :, k0:k1])) for k0, k1 in ranges)
+    else:
+        faces = _imap(pool, _faces_slab, [(_desc(src), k0, k1) for k0, k1 in ranges])
+
     offsets, Ns, sizes, edges = [], [], [], []
     off, prev = 0, None
-    for k0, k1 in ranges:
-        s = np.asarray(src[:, :, k0:k1])
-        cc, N, size = _components(s)
+    for N, size, first_lab, first_cc, last_lab, last_cc in faces:
         if prev is not None:
             prev_lab, prev_cc, prev_off = prev
-            on = (prev_lab == s[:, :, 0]) & (prev_lab != 0)
+            on = (prev_lab == first_lab) & (prev_lab != 0)
             pairs = np.stack(
-                [prev_cc[on].astype(np.int64) + prev_off - 1, cc[:, :, 0][on].astype(np.int64) + off - 1], 1
+                [
+                    prev_cc[on].astype(np.int64) + prev_off - 1,
+                    first_cc[on].astype(np.int64) + off - 1,
+                ],
+                1,
             )
             edges.append(np.unique(pairs, axis=0))
-        prev = (np.array(s[:, :, -1]), np.array(cc[:, :, -1]), off)
+        prev = (last_lab, last_cc, off)
         offsets.append(off)
         Ns.append(N)
         sizes.append(size)
         off += N
-        del s, cc
 
     n_nodes = off
     small = np.zeros(n_nodes, bool)
@@ -236,18 +410,17 @@ def remove_islands_slabs(src, dst, minsize, slab):
         piece_size = np.bincount(piece, weights=np.concatenate(sizes).astype(np.float64))
         small = piece_size[piece] < minsize
 
-    for (k0, k1), off, N, size in zip(ranges, offsets, Ns, sizes):
-        s = np.asarray(src[:, :, k0:k1])
-        cc, N2, size2 = _components(s)
-        if N2 != N or not np.array_equal(size2, size):
-            raise RuntimeError(
-                f"removeislands: relabel mismatch in slab {k0}:{k1} "
-                f"({N} components in pass A, {N2} in pass B, or different sizes)"
-            )
-        drop = np.concatenate([[False], small[off : off + N]])
-        out = s.copy(order="F")
-        out[drop[cc]] = 0
-        dst[:, :, k0:k1] = out
+    if pool is None:
+        for (k0, k1), off, N, size in zip(ranges, offsets, Ns, sizes):
+            s = np.asarray(src[:, :, k0:k1])
+            dst[:, :, k0:k1] = _dust_one(s, k0, k1, N, size, small[off : off + N])
+        return dst
+    args = [
+        (_desc(src), _desc(dst), k0, k1, N, size, small[off : off + N])
+        for (k0, k1), off, N, size in zip(ranges, offsets, Ns, sizes)
+    ]
+    for _ in _imap(pool, _dust_slab, args):
+        pass
     return dst
 
 
@@ -304,87 +477,215 @@ def plan_stages(operations):
     return stages
 
 
-def local_stage_slabs(src, dst, ops, halo, slab, times=None):
-    """The operations ops on src, into dst, per z-slab: each slab's window reaches
-    halo voxels beyond it in z (clipped at the image's ends, where the whole run
-    sees the same boundary), and only the slab itself is written back. x and y
+def _local_one(src, ops, halo, k0, k1, times):
+    """One slab of a local stage: its window reaches halo voxels beyond it in z
+    (clipped at the image's ends, where the whole run sees the same boundary);
+    only the slab itself is returned. times[i] += op i's seconds."""
+    nz = src.shape[2]
+    w0, w1 = max(0, k0 - halo), min(nz, k1 + halo)
+    w = np.array(src[:, :, w0:w1], order="F")
+    for i, (op, kwargs) in enumerate(ops):
+        t0 = time.perf_counter()
+        w = opdict[op](w, **kwargs)
+        times[i] += time.perf_counter() - t0
+    return w[:, :, k0 - w0 : k1 - w0]
+
+
+def _local_slab(src, dst, ops, halo, k0, k1):
+    times = [0.0] * len(ops)
+    _open(dst, "r+")[:, :, k0:k1] = _local_one(_open(src, "r"), ops, halo, k0, k1, times)
+    return times
+
+
+def local_stage_slabs(src, dst, ops, halo, slab, times=None, pool=None):
+    """The operations ops on src, into dst, per z-slab (see _local_one). x and y
     are never cut.
 
     times: a list of len(ops) floats; each op's seconds over all slabs are added
-    to it (the window copy and the write-back are not counted)."""
-    nz = src.shape[2]
-    for k0, k1 in slab_ranges(nz, slab):
-        w0, w1 = max(0, k0 - halo), min(nz, k1 + halo)
-        w = np.array(src[:, :, w0:w1], order="F")
-        for i, (op, kwargs) in enumerate(ops):
-            t0 = time.perf_counter()
-            w = opdict[op](w, **kwargs)
-            if times is not None:
-                times[i] += time.perf_counter() - t0
-        dst[:, :, k0:k1] = w[:, :, k0 - w0 : k1 - w0]
+    to it (the window copy and the write-back are not counted). With a pool,
+    these are seconds summed over the workers, not wall time."""
+    t = [0.0] * len(ops)
+    ranges = slab_ranges(src.shape[2], slab)
+    if pool is None:
+        for k0, k1 in ranges:
+            dst[:, :, k0:k1] = _local_one(src, ops, halo, k0, k1, t)
+    else:
+        args = [(_desc(src), _desc(dst), ops, halo, k0, k1) for k0, k1 in ranges]
+        for ts in _imap(pool, _local_slab, args):
+            t = [a + b for a, b in zip(t, ts)]
+    if times is not None:
+        for i, ti in enumerate(t):
+            times[i] += ti
     return dst
 
 
-def process_image_slabs(infile, dx, operations, slab, num_threads=1, scratch_dir=None):
+def _final_one(s, remapping2):
+    # process_image's order: remap in place, then refit
+    s = fastremap.remap(s, remapping2, in_place=True)
+    return fastremap.refit(s, value=max(remapping2.values()))
+
+
+def _final_slab(src, dst, remapping2, k0, k1):
+    s = np.array(_open(src, "r")[:, :, k0:k1], order="F")
+    _open(dst, "r+")[:, :, k0:k1] = _final_one(s, remapping2)
+
+
+############################################################################################
+### Memory estimate and the whole run
+############################################################################################
+
+
+def slab_memory_estimate(path, dx, slab, stages):
+    """Rough peak bytes one slab holds in any stage (the factors at the top of the
+    module), from the VTI header and one slice. The processed image is taken at the
+    raw dtype's itemsize, an upper bound: refit only narrows it."""
+    dims, spacing, raw_dtype = vti_info(path)
+    b = np.dtype(raw_dtype).itemsize
+    shape = tuple(len(i) for i in resample_indices(dims, spacing, dx))
+    # raw cells one output slab samples, + 1 for the rounding of the nearest index
+    raw_slices = min(dims[2], math.ceil(slab * dx / spacing[2]) + 1)
+    raw = RAW_WINDOW_FACTOR * dims[0] * dims[1] * raw_slices * b
+    halo = max([s[2] for s in stages if s[0] == "local"], default=0)
+    local = LOCAL_WINDOW_FACTOR * shape[0] * shape[1] * min(shape[2], slab + 2 * halo) * b
+    components = shape[0] * shape[1] * min(shape[2], slab) * (2 * b + 8)
+    return max(raw, local, components)
+
+
+def choose_workers(workers, mem_per_slab, mem_gb=None):
+    """workers, lowered (never raised) so that workers x mem_per_slab <= mem_gb GiB.
+    A budget below one slab runs serially, with a warning: slab mode cannot use less."""
+    if isinstance(workers, bool) or not isinstance(workers, numbers.Integral) or workers < 1:
+        raise ValueError(f"slab_workers must be an integer >= 1, got {workers!r}")
+    if mem_gb is None:
+        return workers
+    fit = int(mem_gb * 2**30 // mem_per_slab)
+    if fit < 1:
+        print(
+            f"WARNING: slab_mem_gb {mem_gb} is below one slab's estimated "
+            f"{mem_per_slab / 2**30:.2f} GiB; running 1 slab at a time (lower slab_size to fit)"
+        )
+        return 1
+    if fit < workers:
+        print(f"slab_workers lowered from {workers} to {fit} to fit slab_mem_gb {mem_gb}")
+    return min(workers, fit)
+
+
+def process_image_slabs(
+    infile, dx, operations, slab, num_threads=1, scratch_dir=None, workers=1, mem_gb=None
+):
     """process_image(pv.read(infile), dx, operations, num_threads=num_threads), in
     z-slabs of `slab` output voxels: the same (image, combinedmap, cell_labels,
     cell_counts), default labels only (2..M by voxel count; no keep_ids, ncells).
 
-    Memory is a slab window, not the image: the raw is read slab by slab, and the
-    image lives in F-order memmaps in scratch_dir, at most two at a time (each
-    stage's source is dropped once its output is written). The returned grid's
-    'data' is a view of the last memmap, not a copy (3 GB at dx 200).
+    Memory is a slab window per slab in flight, not the image: the raw is read slab
+    by slab, and the image lives in F-order memmaps in scratch_dir, at most two at a
+    time (each stage's source is dropped once its output is written). The returned
+    grid's 'data' is a view of the last memmap, not a copy (3 GB at dx 200).
+
+    workers:
+        1   -> one slab at a time, numba kernels on num_threads threads
+        P>1 -> P slabs at a time in worker processes with num_threads // P numba
+               threads each; memmaps are named files in scratch_dir, removed when
+               their stage is done or the run fails (a killed run leaves
+               .emimesh_slab_*.raw behind)
+    mem_gb: a budget in GiB that lowers workers to fit (choose_workers). ex3's Slurm
+    enforces no memory limit, so this is the only bound on a shared node.
     """
     # first, so that a bad operation fails before any I/O
     stages = plan_stages(parse_operations(operations))
     numba.set_num_threads(min(num_threads, numba.config.NUMBA_NUM_THREADS))
 
+    mem = slab_memory_estimate(infile, dx, slab, stages)
+    workers = choose_workers(workers, mem, mem_gb)
+    threads = max(1, num_threads // workers)
+    print(
+        f"slab workers: {workers} x {threads} numba threads; estimated memory "
+        f"{mem / 2**30:.2f} GiB per slab, {workers * mem / 2**30:.2f} GiB in total"
+    )
+
+    named = []
+
     def scratch(shape, dtype):
-        return scratch_memmap(shape, dtype, scratch_dir)
+        m = scratch_memmap(shape, dtype, scratch_dir, named=workers > 1)
+        if m.filename:
+            named.append(m.filename)
+        return m
 
-    # the first remap of process_image: labels 1..N in ascending order
-    with timed("count_labels"):
-        labels, _ = label_counts(infile, slab)
-    cell_labels = [int(c) for c in labels if c != 0]
-    remapping = {c: i for i, c in enumerate([0] + cell_labels)}
-    with timed("resample"):
-        img = resample_slabs(infile, remapping, len(cell_labels), dx, slab, scratch)
-    print(f"image size: {img.shape}")
+    def release(m):
+        # workers open per task, so once a stage is done the file is only the
+        # parent's mapping: unlinking frees the space when that goes too
+        if m.filename and os.path.exists(m.filename):
+            os.unlink(m.filename)
 
-    # [timing] labels op<i>_<name>, i the operation's place in `operations`: a
-    # removeislands stage is one operation, a local stage one per operation
-    i = 0
-    for stage in stages:
-        print(f"slab stage {stage[0]}: {stage[1:]}")
-        out = scratch(img.shape, img.dtype)
-        if stage[0] == "removeislands":
-            with timed(f"op{i}_removeislands"):
-                remove_islands_slabs(img, out, stage[1], slab)
-            i += 1
-        else:
-            times = [0.0] * len(stage[1])
-            local_stage_slabs(img, out, stage[1], stage[2], slab, times=times)
-            for (op, _), t in zip(stage[1], times):
-                report(f"op{i}_{op}", t)
+    pool = slab_pool(workers, threads)
+    try:
+        # the first remap of process_image: labels 1..N in ascending order
+        with timed("count_labels"):
+            labels, _ = label_counts(infile, slab, pool)
+        cell_labels = [int(c) for c in labels if c != 0]
+        remapping = {c: i for i, c in enumerate([0] + cell_labels)}
+        with timed("resample"):
+            img = resample_slabs(infile, remapping, len(cell_labels), dx, slab, scratch, pool)
+        print(f"image size: {img.shape}")
+
+        # [timing] labels op<i>_<name>, i the operation's place in `operations`: a
+        # removeislands stage is one operation, a local stage one per operation
+        i = 0
+        for stage in stages:
+            print(f"slab stage {stage[0]}: {stage[1:]}")
+            out = scratch(img.shape, img.dtype)
+            if stage[0] == "removeislands":
+                with timed(f"op{i}_removeislands"):
+                    remove_islands_slabs(img, out, stage[1], slab, pool)
                 i += 1
-        img = out
-    print(f"processed! {img.shape}")
+            else:
+                times = [0.0] * len(stage[1])
+                t0 = time.perf_counter()
+                local_stage_slabs(img, out, stage[1], stage[2], slab, times=times, pool=pool)
+                if pool is not None:
+                    # worker-seconds overlap: share the stage's wall time out in their
+                    # proportion, so the op lines still add up to wall time
+                    wall, total = time.perf_counter() - t0, sum(times)
+                    times = [wall * t / total if total else 0.0 for t in times]
+                for (op, _), t in zip(stage[1], times):
+                    report(f"op{i}_{op}", t)
+                    i += 1
+            release(img)
+            img = out
+        print(f"processed! {img.shape}")
 
-    t0 = time.perf_counter()
-    ranges = slab_ranges(img.shape[2], slab)
-    labels, counts = _unique_over(img[:, :, k0:k1] for k0, k1 in ranges)
-    cell_labels, remapping2, combinedmap = final_relabel(labels, counts, remapping)
-    final = None
-    for k0, k1 in ranges:
-        # process_image's order: remap in place, then refit
-        s = np.array(img[:, :, k0:k1], order="F")
-        s = fastremap.remap(s, remapping2, in_place=True)
-        s = fastremap.refit(s, value=max(remapping2.values()))
-        if final is None:
-            final = scratch(img.shape, s.dtype)
-        final[:, :, k0:k1] = s
-    del img
-    report("final_relabel", time.perf_counter() - t0)
+        t0 = time.perf_counter()
+        ranges = slab_ranges(img.shape[2], slab)
+        if pool is None:
+            labels, counts = _unique_over(img[:, :, k0:k1] for k0, k1 in ranges)
+        else:
+            labels, counts = _merge_counts(
+                _imap(pool, _unique_memmap_slab, [(_desc(img), k0, k1) for k0, k1 in ranges])
+            )
+        cell_labels, remapping2, combinedmap = final_relabel(labels, counts, remapping)
+        if pool is None:
+            final = None
+            for k0, k1 in ranges:
+                s = _final_one(np.array(img[:, :, k0:k1], order="F"), remapping2)
+                if final is None:
+                    final = scratch(img.shape, s.dtype)
+                final[:, :, k0:k1] = s
+        else:
+            # remap in place keeps img's dtype; refit depends only on its kind and the value
+            dtype = fastremap.refit(np.zeros(1, img.dtype), value=max(remapping2.values())).dtype
+            final = scratch(img.shape, dtype)
+            args = [(_desc(img), _desc(final), remapping2, k0, k1) for k0, k1 in ranges]
+            for _ in _imap(pool, _final_slab, args):
+                pass
+        release(img)
+        del img
+        report("final_relabel", time.perf_counter() - t0)
+    finally:
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
+        for p in named:
+            if os.path.exists(p):
+                os.unlink(p)
 
     # as imagemesh.image.np2pv, with a view instead of flatten's copy
     grid = pv.ImageData(dimensions=np.array(final.shape) + 1, spacing=(dx,) * 3, origin=(0, 0, 0))

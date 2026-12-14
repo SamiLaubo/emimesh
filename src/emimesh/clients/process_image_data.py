@@ -29,8 +29,24 @@ def main():
         type=int,
         default=None,
     )
+    parser.add_argument(
+        "--slab_workers",
+        help="with --slab_size: slabs processed at once, in worker processes that share "
+        "--nworkers numba threads (memory grows with it; see --slab_mem_gb)",
+        type=int,
+        default=1,
+    )
+    parser.add_argument(
+        "--slab_mem_gb",
+        help="with --slab_size: memory budget in GiB that lowers --slab_workers to fit "
+        "(estimated, printed at the start); nothing else bounds memory on ex3's Slurm",
+        type=float,
+        default=None,
+    )
 
     args = parser.parse_args()
+    if args.slab_size is None and (args.slab_workers != 1 or args.slab_mem_gb is not None):
+        raise ValueError("--slab_workers and --slab_mem_gb need --slab_size")
     n_parallel = args.nworkers
     print(f"Using {n_parallel} workers...")
     start = time.time()
@@ -49,6 +65,8 @@ def main():
             args.slab_size,
             num_threads=args.nworkers,
             scratch_dir=scratch_dir,
+            workers=args.slab_workers,
+            mem_gb=args.slab_mem_gb,
         )
     else:
         # read image file

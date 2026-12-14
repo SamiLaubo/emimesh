@@ -419,7 +419,9 @@ CLI_OPS = ["-o", "removeislands", "minsize=40", "-o", "dilate", "radius=2",
 def test_cli_slab_size_matches_whole(vti, tmp_path, monkeypatch):
     base = ["--infile", str(vti), "--dx", "24"] + CLI_OPS
     run_cli(monkeypatch, base + ["--output", str(tmp_path / "w" / "processed.vti")])
-    run_cli(monkeypatch, base + ["--slab_size", "3", "--output", str(tmp_path / "s" / "processed.vti")])
+    run_cli(
+        monkeypatch, base + ["--slab_size", "3", "--output", str(tmp_path / "s" / "processed.vti")]
+    )
     w, s = (pv.read(tmp_path / d / "processed.vti") for d in "ws")
     assert np.array_equal(np.asarray(w["data"]), np.asarray(s["data"]))
     stat = "imagestatistic.yml"
@@ -457,7 +459,9 @@ def test_scratch_memmap_reserves_disk_up_front(tmp_path, monkeypatch):
     # a full disk must fail here with ENOSPC, not with SIGBUS halfway through a stage
     calls, real = [], os.posix_fallocate
     monkeypatch.setattr(
-        process_slabs.os, "posix_fallocate", lambda fd, off, n: calls.append((off, n)) or real(fd, off, n)
+        process_slabs.os,
+        "posix_fallocate",
+        lambda fd, off, n: calls.append((off, n)) or real(fd, off, n),
     )
     m = scratch_memmap((5, 4, 3), np.uint16, tmp_path)
     assert calls == [(0, 120)] and not m.any()
@@ -465,7 +469,9 @@ def test_scratch_memmap_reserves_disk_up_front(tmp_path, monkeypatch):
 
 def test_plan_stages_keeps_a_float_minsize():
     # cc3d.dust compares sizes with the threshold as given: 2.5 removes a 2-voxel piece
-    assert plan_stages(parse_operations([["removeislands", "minsize=2.5"]])) == [("removeislands", 2.5)]
+    assert plan_stages(parse_operations([["removeislands", "minsize=2.5"]])) == [
+        ("removeislands", 2.5)
+    ]
 
 
 def test_plan_stages_rejects_a_minsize_range():
@@ -536,4 +542,160 @@ def test_cli_slab_size_with_ncells_raises(vti, tmp_path, monkeypatch):
     argv = ["--infile", str(vti), "--dx", "24", "--ncells", "2", "--slab_size", "3",
             "--output", str(tmp_path / "processed.vti")] + CLI_OPS  # fmt: skip
     with pytest.raises(NotImplementedError, match="ncells"):
+        run_cli(monkeypatch, argv)
+
+
+############################################################################################
+### Parallel slabs (workers > 1)
+############################################################################################
+
+
+@pytest.fixture(scope="module")
+def pool():
+    """One forkserver pool for the stage tests: a worker's start imports emimesh."""
+    p = process_slabs.slab_pool(2, 1)
+    yield p
+    p.shutdown()
+
+
+def named(a, tmp_path):
+    m = scratch_memmap(a.shape, a.dtype, tmp_path, named=True)
+    m[:] = a
+    return m
+
+
+@pytest.mark.parametrize("slab", [1, 3, 7, 1000])
+@pytest.mark.parametrize("m", [5, 40])
+def test_remove_islands_parallel_matches_dust(pool, tmp_path, slab, m):
+    a = np.asfortranarray(cells((24, 22, 20), n=12).astype(np.uint8) % 4)
+    src, dst = named(a, tmp_path), scratch_memmap(a.shape, a.dtype, tmp_path, named=True)
+    remove_islands_slabs(src, dst, m, slab, pool)
+    assert np.array_equal(dst, dust(a, m))
+    assert np.array_equal(src, a)
+
+
+def test_remove_islands_parallel_u_shape_joined_far_away(pool, tmp_path):
+    # the join of the two columns is 9 slabs from where most of them sit
+    a = np.zeros((5, 5, 20), np.uint8, order="F")
+    a[1, 1, :] = 1
+    a[3, 1, :] = 1
+    a[1:4, 1, 19] = 1
+    for m, kept in [(41, True), (42, False)]:
+        dst = scratch_memmap(a.shape, a.dtype, tmp_path, named=True)
+        remove_islands_slabs(named(a, tmp_path), dst, m, 2, pool)
+        assert np.array_equal(dst, dust(a, m)) and dst.any() == kept
+
+
+@pytest.mark.parametrize("slab", [1, 4, 1000])
+def test_local_stage_parallel_matches_whole(pool, tmp_path, slab):
+    a = np.asfortranarray(cells((26, 24, 30), n=14).astype(np.uint8) % 5)
+    ((_, ops, halo),) = plan_stages(parse_operations(PAIR_OPS_SPLIT))
+    dst = scratch_memmap(a.shape, a.dtype, tmp_path, named=True)
+    times = [0.0] * len(ops)
+    local_stage_slabs(named(a, tmp_path), dst, ops, halo, slab, times=times, pool=pool)
+    assert np.array_equal(dst, apply_whole(a.copy(order="F"), ops))
+    assert all(t > 0 for t in times)
+
+
+@pytest.mark.parametrize("fixture", ["vti", "vti_body_ids", "vti_300_labels"])
+def test_label_counts_and_resample_parallel(pool, tmp_path, fixture, request):
+    path = request.getfixturevalue(fixture)
+    L0, C0 = label_counts(path, 4)
+    L1, C1 = label_counts(path, 4, pool)
+    assert L0.dtype == L1.dtype and np.array_equal(L0, L1) and np.array_equal(C0, C1)
+    remapping = {int(c): i for i, c in enumerate(L0)}
+    ref = resample_slabs(path, remapping, len(L0) - 1, 24, 3, in_ram)
+
+    def factory(shape, dtype):
+        return scratch_memmap(shape, dtype, tmp_path, named=True)
+
+    out = resample_slabs(path, remapping, len(L0) - 1, 24, 3, factory, pool)
+    assert ref.dtype == out.dtype and np.array_equal(ref, out)
+
+
+def test_parallel_stage_rejects_in_ram_arrays(pool):
+    a = np.zeros((4, 4, 6), np.uint8, order="F")
+    with pytest.raises(TypeError, match="named memmaps"):
+        remove_islands_slabs(a, np.zeros_like(a), 3, 2, pool)
+
+
+def both_parallel(vti, ops, dx, slab, tmp_path, workers):
+    ops = [o.split() for o in ops]
+    ref = process_image(pv.read(vti), dx, ops)
+    scratch = tmp_path / "scratch"  # not tmp_path: the vti fixture lives there
+    scratch.mkdir()
+    out = process_image_slabs(
+        vti, dx, ops, slab, num_threads=2, scratch_dir=scratch, workers=workers
+    )
+    assert list(scratch.iterdir()) == []  # every named memmap removed
+    return ref, out
+
+
+@pytest.mark.parametrize("workers", [2, 4])
+@pytest.mark.parametrize(
+    "ops",
+    [
+        ["removeislands minsize=40"] + PAIR_OPS,
+        PAIR_OPS + ["removeislands minsize=40", "dilate radius=1"],
+    ],
+)
+def test_slabs_parallel_match_whole(vti, ops, tmp_path, workers):
+    assert_same(*both_parallel(vti, ops, 24, 3, tmp_path, workers))
+
+
+def test_slabs_parallel_match_whole_many_labels(vti_300_labels, tmp_path):
+    assert_same(*both_parallel(vti_300_labels, PAIR_OPS, 24, 3, tmp_path, 2))
+
+
+def test_slabs_parallel_failure_leaves_no_file(vti, tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(process_slabs, "remove_islands_slabs", boom)  # after the resample pass
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    with pytest.raises(RuntimeError, match="boom"):
+        process_image_slabs(
+            vti, 24, [["removeislands", "minsize=5"]], 3, scratch_dir=scratch, workers=2
+        )
+    assert list(scratch.iterdir()) == []
+
+
+def test_choose_workers():
+    gib = 2**30
+    assert process_slabs.choose_workers(4, gib) == 4  # no budget: as set
+    assert process_slabs.choose_workers(4, gib, mem_gb=2.5) == 2  # lowered to fit
+    assert process_slabs.choose_workers(2, gib, mem_gb=100) == 2  # never raised
+    assert process_slabs.choose_workers(4, gib, mem_gb=0.5) == 1  # below one slab: serial
+    for bad in [0, -1, 1.5, True]:
+        with pytest.raises(ValueError, match="slab_workers"):
+            process_slabs.choose_workers(bad, gib)
+
+
+def test_slab_mem_gb_lowers_workers(vti, tmp_path, capsys):
+    ((_, ops, halo),) = plan_stages(parse_operations(PAIR_OPS_SPLIT))
+    mem = process_slabs.slab_memory_estimate(vti, 24, 3, [("local", ops, halo)])
+    process_image_slabs(
+        vti, 24, PAIR_OPS_SPLIT, 3, scratch_dir=tmp_path, workers=4, mem_gb=1.5 * mem / 2**30
+    )
+    assert "lowered from 4 to 1" in capsys.readouterr().out
+
+
+def test_cli_slab_workers_matches_whole(vti, tmp_path, monkeypatch, capsys):
+    base = ["--infile", str(vti), "--dx", "24"] + CLI_OPS
+    run_cli(monkeypatch, base + ["--output", str(tmp_path / "w" / "processed.vti")])
+    run_cli(monkeypatch, base + ["--slab_size", "3", "--slab_workers", "2",
+                                 "--output", str(tmp_path / "s" / "processed.vti")])  # fmt: skip
+    assert "slab workers: 2" in capsys.readouterr().out
+    w, s = (pv.read(tmp_path / d / "processed.vti") for d in "ws")
+    assert np.array_equal(np.asarray(w["data"]), np.asarray(s["data"]))
+    stat = "imagestatistic.yml"
+    assert (tmp_path / "w" / stat).read_text() == (tmp_path / "s" / stat).read_text()
+    assert sorted(p.name for p in (tmp_path / "s").iterdir()) == [stat, "processed.vti"]
+
+
+def test_cli_slab_workers_needs_slab_size(vti, tmp_path, monkeypatch):
+    argv = ["--infile", str(vti), "--dx", "24", "--slab_workers", "2",
+            "--output", str(tmp_path / "processed.vti")] + CLI_OPS  # fmt: skip
+    with pytest.raises(ValueError, match="slab_size"):
         run_cli(monkeypatch, argv)
