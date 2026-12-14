@@ -16,14 +16,12 @@ mc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mc)
 
 
-def test_grid_has_14_points():
+def test_grid_has_13_points():
+    """defq dropped on 2026-12-14 (busy): genoaxq grid + one milanq point."""
     pts = mc.grid_points()
-    assert len(pts) == 14
+    assert len(pts) == 13
     assert sum(p["partition"] == "genoaxq" for p in pts) == 12
-    assert {p["name"] for p in pts if p["partition"] != "genoaxq"} == {
-        "bench/s300_dx400_milanq",
-        "bench/s300_dx400_defq",
-    }
+    assert {p["name"] for p in pts if p["partition"] != "genoaxq"} == {"bench/s300_dx400_milanq"}
 
 
 def test_stage_of():
@@ -31,7 +29,7 @@ def test_stage_of():
 
 
 def test_grid_order_primary_first_within_stage():
-    """genoaxq first, so it downloads the raw that milanq and defq then reuse."""
+    """genoaxq first, so it downloads the raw that milanq then reuses."""
     pts = mc.grid_points()
     assert [p["stage"] for p in pts] == sorted(p["stage"] for p in pts)
     names = [p["name"] for p in pts]
@@ -73,13 +71,13 @@ def test_command_has_partition_and_times():
 def test_main_writes_configs_and_script(tmp_path):
     mc.main(["--outdir", str(tmp_path / "bench"), "--script", str(tmp_path / "run_sweep.sh")])
     files = sorted((tmp_path / "bench").glob("*.yml"))
-    assert len(files) == 14 and all("/" not in f.stem for f in files)
+    assert len(files) == 13 and all("/" not in f.stem for f in files)
     c = yaml.safe_load((tmp_path / "bench" / "s300_dx400_genoaxq.yml").read_text())
     assert c["raw"]["size"] == 300000
     script = (tmp_path / "run_sweep.sh").read_text()
     assert script.startswith("#!/bin/bash") and 'case "$1" in' in script
     assert 'cd "$(dirname "$0")/../.."' in script
-    assert script.count("snakemake ") == 14
+    assert script.count("snakemake ") == 13
 
 
 def test_every_long_rule_gets_a_stage_time():

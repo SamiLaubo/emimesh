@@ -1,7 +1,7 @@
 """
 Configs and a staged run script for the ex3 timing sweep: wall time and peak
 memory of every pipeline rule over a size x dx grid, on genoaxq, plus one point
-on milanq and defq to compare node types.
+on milanq to compare node types.
 
 usage (from the emimesh root, on ex3):
     python benchmarks/ex3_sweep/make_configs.py
@@ -23,7 +23,8 @@ PRIMARY = "genoaxq"
 # the one point repeated on the other partitions: n = 750, cheap but past the
 # sizes where start-up costs dominate
 PARTITION_POINT = (300, 400)
-EXTRA_PARTITIONS = ["milanq", "defq"]
+# defq dropped on 2026-12-14: busy
+EXTRA_PARTITIONS = ["milanq"]
 
 # The neuron pair of config_files/neuron_pair.yml. Embedded instead of read from
 # disk: config_files/** is gitignored, so this committed copy is the record of
@@ -110,7 +111,7 @@ def _point(size_um, dx, partition):
 def grid_points():
     """Every point of the sweep, in run order: by stage, then n, PRIMARY first, so
     the genoaxq run of the partition point downloads the raw volume that the
-    milanq and defq runs then take from the cache."""
+    milanq run then takes from the cache."""
     pts = [_point(s, dx, PRIMARY) for s in SIZES_UM for dx in DXS]
     pts += [_point(*PARTITION_POINT, p) for p in EXTRA_PARTITIONS]
     return sorted(pts, key=lambda p: (p["stage"], p["n"], p["partition"] != PRIMARY))
