@@ -1,3 +1,5 @@
+import time
+
 import numpy as np
 import yaml
 import fastremap
@@ -22,6 +24,7 @@ from imagemesh.reconnect import reconnect
 from nbmorph import separate_labels
 
 from emimesh.separate import separate_cells
+from emimesh.timing import report
 
 opdict = {
     "merge": mergecells,
@@ -136,6 +139,9 @@ def process_image(
     resolution = imggrid.spacing
     img = img.reshape(dims - np.array([1, 1, 1]), order="F")
 
+    # [timing] "resample" spans unique + remap + resample, the slab path's
+    # count_labels + resample together
+    t_resample = time.perf_counter()
     # get cells labels, and filter by n-largest (if requested)
     cell_labels, cell_counts = fastremap.unique(img, return_counts=True)
     if ncells:
@@ -160,6 +166,7 @@ def process_image(
 
     # interpolate into the specified, isotropic grid with size dx
     img = resample_nearest(img, resolution, dx)
+    report("resample", time.perf_counter() - t_resample)
     print(f"image size: {img.shape}")
     resolution = np.array([dx] * 3)
     roi = None
@@ -170,8 +177,11 @@ def process_image(
 
     # parse user specified operations, and iterate over them:
     operations = parse_operations(operations)
-    for op, kwargs in operations:
+    # [timing] op<i>_<name>, i the operation's place in `operations`, so a
+    # repeated name stays distinct; roigenerate/roiapply are not timed
+    for i, (op, kwargs) in enumerate(operations):
         print(op, kwargs)
+        t_op = time.perf_counter()
         for k in kwargs.keys():
             if "label" in k:
                 labels = kwargs[k]
@@ -203,8 +213,10 @@ def process_image(
             resolution = resolution / float(kwargs["factor"])
             origin = tuple(o * int(kwargs["factor"]) for o in origin)
             ref = img.copy()
+        report(f"op{i}_{op}", time.perf_counter() - t_op)
 
     print(f"processed! {img.shape}")
+    t_final = time.perf_counter()
 
     # remap labels to smaller, sequential ints again, since many labels might have disappeared...
     cell_labels, cell_counts = fastremap.unique(img, return_counts=True)
@@ -230,6 +242,7 @@ def process_image(
     imggrid = np2pv(img, resolution)
     if roi is not None:
         imggrid["roimask"] = np.array(roi).flatten(order="F")
+    report("final_relabel", time.perf_counter() - t_final)
 
     return imggrid, combinedmap, cell_labels, cell_counts
 

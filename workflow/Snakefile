@@ -22,6 +22,10 @@ raw_dir = "results/_raw_cache/" + raw_cache_key(
 processed_dir = "results/{name}/processed/"
 surf_dir = "results/{name}/surfaces/"
 mesh_dir = "results/{name}/meshes/"
+# Snakemake writes wall time, peak memory and CPU time of every rule here, one
+# tsv per rule; read by benchmarks/ex3_sweep/collect.py. Memory is sampled every
+# 30 s after the first seconds, so max_rss is a lower bound.
+bench_dir = "results/{name}/benchmarks/"
 
 # Which configs have used this cache entry. Recorded here, at parse time, and
 # NOT inside downloadImageData's shell: on a cache hit - the whole point of the
@@ -102,6 +106,10 @@ rule downloadImageData:
     output:
         rawdata=raw_data_path,
         labelmap=label_map_path
+    # beside the shared raw cache, as the rule has no {name}: a cache hit skips
+    # the rule, so only the first config to download records a time
+    benchmark:
+        raw_dir + "benchmark_download.tsv"
     conda:
         conda_env
     params:
@@ -126,6 +134,8 @@ rule processImageData:
     output:
         imagestatistic,
         outfile=processed_data_path,
+    benchmark:
+        bench_dir + "processImageData.tsv"
     conda:
         "envs/environment.yml"
     resources:
@@ -147,6 +157,8 @@ rule extractSurfaces:
         processeddata=processed_data_path
     output:
         surf=surf_smooth_path
+    benchmark:
+        bench_dir + "extractSurfaces.tsv"
     resources:
         time=120,
         ntasks=lambda wildcards: size_to_ntasks(voxels),
@@ -166,6 +178,8 @@ rule adjustECSShare:
         surf=surf_smooth_path
     output:
         surf=surf_ecs_path
+    benchmark:
+        bench_dir + "adjustECSShare.tsv"
     conda:
         conda_env
     params:
@@ -182,6 +196,8 @@ rule generateMesh:
     output:
         outfile=mesh_path,
         surf=surf_dec_path,
+    benchmark:
+        bench_dir + "generateMesh.tsv"
     conda:
         conda_env
     resources:
@@ -207,6 +223,8 @@ rule evaluateMesh:
         mesh_path
     output:
         meshstatistic
+    benchmark:
+        bench_dir + "evaluateMesh.tsv"
     conda:
         conda_env
     threads: 1
@@ -221,6 +239,8 @@ rule takeScreenshot:
         mesh_path
     output:
         mesh_img
+    benchmark:
+        bench_dir + "takeScreenshot.tsv"
     conda:
         conda_env
     threads: 1
@@ -235,6 +255,8 @@ rule generateAnalysisPlot:
         infile=imagestatistic
     output:
         plotfile=cellsizeplot
+    benchmark:
+        bench_dir + "generateAnalysisPlot.tsv"
     conda:
         conda_env
     shell:
@@ -249,6 +271,8 @@ rule labelMesh:
     output:
         cell_type_mapping=cell_type_mapping,
         neuron_type_mapping=neuron_type_mapping
+    benchmark:
+        bench_dir + "labelMesh.tsv"
     conda:
         conda_env
     shell:

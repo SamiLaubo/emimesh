@@ -32,6 +32,7 @@ from emimesh.process_slabs import (
     slab_ranges,
     vti_info,
 )
+from emimesh.timing import parse_timings
 
 BODY = 10**9
 DIMS = (30, 28, 26)
@@ -482,6 +483,53 @@ def test_slabs_float_minsize_matches_whole(tmp_path):
     ref, out = both(vti, ["removeislands minsize=2.5"], 16, 3, tmp_path)
     assert len(ref[2]) == 1  # only the big piece left
     assert_same(ref, out)
+
+
+PAIR_LABELS = {
+    "op0_removeislands",
+    "op1_dilate",
+    "op2_smooth",
+    "op3_erode",
+    "resample",
+    "final_relabel",
+}
+
+
+def test_slab_path_reports_every_operation(vti, tmp_path, capsys):
+    """One [timing] line per operation, numbered by its place in --operation, so
+    the ex3 sweep can tell which step of processImageData carries the cost."""
+    ops = [["removeislands", "minsize=5"]] + PAIR_OPS_SPLIT
+    process_image_slabs(vti, 24, ops, 3, scratch_dir=tmp_path)
+    labels = set(parse_timings(capsys.readouterr().out))
+    assert labels >= PAIR_LABELS | {"count_labels"}
+
+
+def test_whole_path_reports_every_operation(vti, capsys):
+    process_image(pv.read(vti), 24, [["removeislands", "minsize=5"]] + PAIR_OPS_SPLIT)
+    assert set(parse_timings(capsys.readouterr().out)) >= PAIR_LABELS
+
+
+def test_slab_op_times_leave_output_unchanged():
+    """times= only adds up seconds per op: the stage's output is the same array."""
+    img = np.asfortranarray(cells((26, 24, 30), n=14).astype(np.uint8) % 5)
+    ((_, ops, halo),) = plan_stages(parse_operations(PAIR_OPS_SPLIT))
+    a = local_stage_slabs(img, np.zeros_like(img, order="F"), ops, halo, 4)
+    times = [0.0] * len(ops)
+    b = local_stage_slabs(img, np.zeros_like(img, order="F"), ops, halo, 4, times=times)
+    assert np.array_equal(a, b)
+    assert all(t > 0 for t in times)
+
+
+@pytest.mark.parametrize("slab", [None, "3"])
+def test_cli_reports_read_write_total(vti, tmp_path, monkeypatch, capsys, slab):
+    out = str(tmp_path / "processed.vti")
+    argv = ["--infile", str(vti), "--dx", "24", "--output", out] + CLI_OPS
+    if slab is not None:
+        argv += ["--slab_size", slab]
+    run_cli(monkeypatch, argv)
+    labels = set(parse_timings(capsys.readouterr().out))
+    assert labels >= {"write", "total"}
+    assert ("read" in labels) == (slab is None)  # slab mode reads per slab, inside resample
 
 
 def test_cli_slab_size_with_ncells_raises(vti, tmp_path, monkeypatch):

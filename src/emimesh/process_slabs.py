@@ -9,6 +9,7 @@ sub-extent without decoding the rest) and in an F-order memmap.
 import numbers
 import os
 import tempfile
+import time
 
 import cc3d
 import fastremap
@@ -27,6 +28,7 @@ from emimesh.process_image_data import (
     parse_operations,
     resample_indices,
 )
+from emimesh.timing import report, timed
 
 # The operations slab mode runs, and the kwargs each may take. Everything else
 # (labels=..., keep_boundary, roi*, reconnect, remove_pinches, upsample, ...)
@@ -302,17 +304,23 @@ def plan_stages(operations):
     return stages
 
 
-def local_stage_slabs(src, dst, ops, halo, slab):
+def local_stage_slabs(src, dst, ops, halo, slab, times=None):
     """The operations ops on src, into dst, per z-slab: each slab's window reaches
     halo voxels beyond it in z (clipped at the image's ends, where the whole run
     sees the same boundary), and only the slab itself is written back. x and y
-    are never cut."""
+    are never cut.
+
+    times: a list of len(ops) floats; each op's seconds over all slabs are added
+    to it (the window copy and the write-back are not counted)."""
     nz = src.shape[2]
     for k0, k1 in slab_ranges(nz, slab):
         w0, w1 = max(0, k0 - halo), min(nz, k1 + halo)
         w = np.array(src[:, :, w0:w1], order="F")
-        for op, kwargs in ops:
+        for i, (op, kwargs) in enumerate(ops):
+            t0 = time.perf_counter()
             w = opdict[op](w, **kwargs)
+            if times is not None:
+                times[i] += time.perf_counter() - t0
         dst[:, :, k0:k1] = w[:, :, k0 - w0 : k1 - w0]
     return dst
 
@@ -335,22 +343,34 @@ def process_image_slabs(infile, dx, operations, slab, num_threads=1, scratch_dir
         return scratch_memmap(shape, dtype, scratch_dir)
 
     # the first remap of process_image: labels 1..N in ascending order
-    labels, _ = label_counts(infile, slab)
+    with timed("count_labels"):
+        labels, _ = label_counts(infile, slab)
     cell_labels = [int(c) for c in labels if c != 0]
     remapping = {c: i for i, c in enumerate([0] + cell_labels)}
-    img = resample_slabs(infile, remapping, len(cell_labels), dx, slab, scratch)
+    with timed("resample"):
+        img = resample_slabs(infile, remapping, len(cell_labels), dx, slab, scratch)
     print(f"image size: {img.shape}")
 
+    # [timing] labels op<i>_<name>, i the operation's place in `operations`: a
+    # removeislands stage is one operation, a local stage one per operation
+    i = 0
     for stage in stages:
         print(f"slab stage {stage[0]}: {stage[1:]}")
         out = scratch(img.shape, img.dtype)
         if stage[0] == "removeislands":
-            remove_islands_slabs(img, out, stage[1], slab)
+            with timed(f"op{i}_removeislands"):
+                remove_islands_slabs(img, out, stage[1], slab)
+            i += 1
         else:
-            local_stage_slabs(img, out, stage[1], stage[2], slab)
+            times = [0.0] * len(stage[1])
+            local_stage_slabs(img, out, stage[1], stage[2], slab, times=times)
+            for (op, _), t in zip(stage[1], times):
+                report(f"op{i}_{op}", t)
+                i += 1
         img = out
     print(f"processed! {img.shape}")
 
+    t0 = time.perf_counter()
     ranges = slab_ranges(img.shape[2], slab)
     labels, counts = _unique_over(img[:, :, k0:k1] for k0, k1 in ranges)
     cell_labels, remapping2, combinedmap = final_relabel(labels, counts, remapping)
@@ -364,6 +384,7 @@ def process_image_slabs(infile, dx, operations, slab, num_threads=1, scratch_dir
             final = scratch(img.shape, s.dtype)
         final[:, :, k0:k1] = s
     del img
+    report("final_relabel", time.perf_counter() - t0)
 
     # as imagemesh.image.np2pv, with a view instead of flatten's copy
     grid = pv.ImageData(dimensions=np.array(final.shape) + 1, spacing=(dx,) * 3, origin=(0, 0, 0))

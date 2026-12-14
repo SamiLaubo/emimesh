@@ -9,6 +9,7 @@ import yaml
 from emimesh.process_image_data import process_image
 from emimesh.process_slabs import process_image_slabs
 from emimesh.label_map import compose_label_map, load_label_map, translate_operation_labels
+from emimesh.timing import report, timed
 
 def main():
     parser = argparse.ArgumentParser()
@@ -51,7 +52,8 @@ def main():
         )
     else:
         # read image file
-        imggrid = pv.read(args.infile)
+        with timed("read"):
+            imggrid = pv.read(args.infile)
 
         label_map = load_label_map(args.infile, args.label_map)
 
@@ -75,7 +77,9 @@ def main():
     with open(resdir / "imagestatistic.yml", "w") as mesh_stat_file:
         yaml.dump(mesh_statistics, mesh_stat_file)
 
-    imggrid.save(args.output)
+    with timed("write"):
+        imggrid.save(args.output)
+    report("total", time.time() - start)
 
 if __name__ == "__main__":
     main()
