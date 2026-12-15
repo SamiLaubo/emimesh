@@ -1,5 +1,8 @@
-"""Tests for the curved (quadratic) meshes of emi-generate-mesh --curved True."""
+"""Tests for emi-generate-mesh: curved (quadratic) meshes and thread setup."""
 
+import os
+
+import numba
 import numpy as np
 import pyvista as pv
 from imagemesh.curved import compute_quadratic_quality
@@ -7,7 +10,7 @@ from imagemesh.image import np2pv
 from imagemesh.surface import label_volumes
 from imagemesh.tetmesh import compute_surface_volume, mesh_surface
 
-from emimesh.clients.generate_mesh import curve_mesh
+from emimesh.clients.generate_mesh import curve_mesh, set_num_threads
 from emimesh.clients.generate_surface_tags import mark_interfaces
 from emimesh.extract_surfaces import extract_surface
 
@@ -35,3 +38,13 @@ def test_curve_mesh():
     facets = mark_interfaces(quad, outer_offset=10)
     assert set(facets.celltypes) == {pv.CellType.QUADRATIC_TRIANGLE}
     assert set(np.unique(facets["boundaries"])) == {2, 11}
+
+
+def test_set_num_threads():
+    """0 means every CPU the process may run on; numba follows the count."""
+    try:
+        assert set_num_threads(0) == len(os.sched_getaffinity(0))
+        assert set_num_threads(1) == 1
+        assert numba.get_num_threads() == 1
+    finally:
+        numba.set_num_threads(numba.config.NUMBA_NUM_THREADS)

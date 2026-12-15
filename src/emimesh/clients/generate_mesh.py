@@ -1,6 +1,8 @@
 import argparse
+import os
 import time
 
+import numba
 import pyvista as pv
 from imagemesh.curved import (
     adaptive_snap_boundaries,
@@ -8,9 +10,9 @@ from imagemesh.curved import (
     print_quality_stats,
     straighten_inverted_cells,
 )
-from imagemesh.tetmesh import mesh_surface
 
 from emimesh.evaluate_mesh import lstr
+from emimesh.tetwild_watch import mesh_surface_watched
 
 
 def main():
@@ -41,7 +43,33 @@ def main():
     parser.add_argument(
         "--surface_output", help="optional output of the simplified surface", type=str
     )
-    parser.add_argument("--max_threads", help="max number of threads", type=int, default=1)
+    parser.add_argument(
+        "--max_threads",
+        help="threads of the simplification (numba) and of fTetWild; 0 for all CPUs this "
+        "process may run on (the whole node, or the Slurm allocation if Slurm pins CPUs)",
+        type=int,
+        default=0,
+    )
+    parser.add_argument(
+        "--stall_passes",
+        help="stop fTetWild when its worst element has not improved (see --stall_improvement) "
+        "for this many optimisation passes, and rerun it with the passes up to the best one; "
+        "0 to let it run to stopquality or --max_opt_passes",
+        type=int,
+        default=8,
+    )
+    parser.add_argument(
+        "--stall_improvement",
+        help="relative decrease of the worst energy that counts as an improvement",
+        type=float,
+        default=0.1,
+    )
+    parser.add_argument(
+        "--max_opt_passes",
+        help="hard limit of fTetWild's optimisation passes (its num_opt_iter)",
+        type=int,
+        default=80,
+    )
     parser.add_argument(
         "--curved",
         help="curved (10-node) tets, with their boundary and interface nodes snapped onto "
@@ -51,14 +79,18 @@ def main():
     )
 
     args = parser.parse_args()
+    args.max_threads = set_num_threads(args.max_threads)
     surf = pv.read(args.infile)
     if args.simplify_eps is None:
         args.simplify_eps = 0.5 * float(surf.field_data["dx"][0])
-    volmesh, dec = mesh_surface(
+    volmesh, dec = mesh_surface_watched(
         surf,
         envelopsize=args.envelopsize,
         simplify_eps=args.simplify_eps,
+        stall_passes=args.stall_passes,
+        stall_improvement=args.stall_improvement,
         stop_energy=args.stopquality,
+        num_opt_iter=args.max_opt_passes,
         edge_length_fac=args.edge_length_fac,
         num_threads=args.max_threads,
     )
@@ -68,6 +100,19 @@ def main():
         dec.save(args.surface_output)
     pv.save_meshio(args.output, volmesh)
     print(volmesh.array_names)
+
+
+def set_num_threads(max_threads):
+    """Thread count for numba and fTetWild: max_threads, or with 0 all CPUs the
+    process may run on. Returns the count used.
+
+    Without this the simplification used numba's default, every CPU of the node,
+    whatever --max_threads said (~100 busy cores on genoaxq for 24 requested)."""
+    n = max_threads if max_threads > 0 else len(os.sched_getaffinity(0))
+    # numba cannot exceed the pool size it started with (NUMBA_NUM_THREADS)
+    numba.set_num_threads(min(n, numba.config.NUMBA_NUM_THREADS))
+    print(f"threads: {n} (numba {numba.get_num_threads()})")
+    return n
 
 
 def str_to_bool(value):

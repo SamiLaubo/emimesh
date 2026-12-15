@@ -22,7 +22,9 @@ dependencies = [
     "numba",
     "scipy",
     "vtk>=9.6.0",
-    "imagemesh @ git+https://github.com/MariusCausemann/imagemesh",
+    # must name the same URL as workflow/envs/environment.yml: pip refuses two sources for
+    # one package (ResolutionImpossible). Back to upstream once surface-quads-native-dtype is merged
+    "imagemesh @ git+https://github.com/SamiLaubo/imagemesh@surface-quads-native-dtype",
     "caveclient",
 ]
 name = "EMIMesh"

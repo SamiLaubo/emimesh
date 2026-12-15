@@ -206,6 +206,9 @@ rule generateMesh:
     threads: lambda wildcards: size_to_ntasks(voxels),
     params:
         options=dict_to_optionsstring(config["meshing"])
+    # --max_threads 0: every CPU of the node the job lands on (ex3 does not pin
+    # CPUs, so ntasks above only reserves, it does not limit); the partition list
+    # is mixed, so the core count is only known at run time
     shell:
         """
         emi-generate-mesh \
@@ -213,7 +216,7 @@ rule generateMesh:
         {params.options} \
         --output {output.outfile} \
         --surface_output {output.surf} \
-        --max_threads {threads}
+        --max_threads 0
         """
 
 
