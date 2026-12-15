@@ -1,10 +1,13 @@
 """Tests for emimesh.extract_surfaces and the meshing of its surfaces with imagemesh."""
 
+import hashlib
+
 import numpy as np
 import pytest
 import pyvista as pv
 from imagemesh.image import np2pv
 from imagemesh.surface import label_volumes as surface_volumes
+from imagemesh.surface import surface_quads
 from imagemesh.tetmesh import mesh_surface
 
 from emimesh.extract_surfaces import ECS_LABEL, extract_surface, prepare_labels
@@ -105,6 +108,66 @@ def test_extract_surface_edge_pinch():
         side = np.repeat((L == label).any(axis=1), F.shape[1])
         _, count = np.unique(edges[side], axis=0, return_counts=True)
         assert np.all(count == 2)
+
+
+@pytest.mark.parametrize("roi", [False, True])
+def test_prepare_labels_inplace(roi):
+    """inplace gives the same labels as the copy, in imggrid's own buffer."""
+    ref = prepare_labels(two_cells(roi))
+    imggrid = two_cells(roi)
+    grid = prepare_labels(imggrid, inplace=True)
+    assert np.array_equal(grid["data"], ref["data"])
+    assert np.shares_memory(np.asarray(grid["data"]), np.asarray(imggrid["data"]))
+
+
+def dense_labels(dtype=np.int64, seed=0):
+    """Random labels 0, 2, 3, 4 at high density: full of checkerboards and
+    edge and corner pinches, the cases _corner_copies decides on."""
+    rng = np.random.default_rng(seed)
+    d = rng.choice(4, size=(24, 21, 19), p=[0.5, 1 / 6, 1 / 6, 1 / 6])
+    d[d > 0] += 1
+    return d.astype(dtype)
+
+
+def digest(surf):
+    """Hash of points, faces and the values of boundary_labels; the labels are
+    cast to int64, as their dtype follows the dtype of the image."""
+    h = hashlib.sha256()
+    h.update(np.asarray(surf.points, np.float64).tobytes())
+    h.update(np.asarray(surf.regular_faces, np.int64).tobytes())
+    h.update(np.asarray(surf.cell_data["boundary_labels"], np.int64).tobytes())
+    return h.hexdigest()
+
+
+def test_surface_quads_pinned():
+    """The unsmoothed surface net of dense_labels() as imagemesh 415578b gives
+    it (labels padded as int64). Its points are voxel corners, so the digest is
+    exact on any machine; it guards the padding of the labels in their own dtype."""
+    surf = surface_quads(np2pv(dense_labels(), (DX,) * 3))
+    assert surf.n_cells == 19801
+    assert digest(surf) == "24ad6e30b3cb6f432dee4094899b870a68b40c74cb890b9ff063758d5b2b33f5"
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32, np.int32, np.uint64])
+def test_extract_surface_independent_of_label_dtype(dtype):
+    """The smoothed surface does not depend on the integer type of the labels
+    (uint64 is cast to int64: numba compares uint64 with int64 via float64)."""
+    ref = extract_surface(np2pv(dense_labels(np.int64), (DX,) * 3))
+    surf = extract_surface(np2pv(dense_labels(dtype), (DX,) * 3))
+    assert digest(surf) == digest(ref)
+
+
+def test_surface_quads_background_outside_dtype():
+    """A background_value the label dtype cannot hold (300 in uint8) must not
+    wrap onto a real label (300 % 256 = 44) while the faces are found. Only the
+    geometry is compared: boundary_labels is returned in the image's dtype, so
+    300 reads 44 there in uint8 (as in imagemesh 415578b)."""
+    rng = np.random.default_rng(2)
+    d = rng.choice([7, 44, 9], size=(10, 10, 10))
+    ref = surface_quads(np2pv(d.astype(np.int64), (DX,) * 3), background_value=300)
+    surf = surface_quads(np2pv(d.astype(np.uint8), (DX,) * 3), background_value=300)
+    assert np.array_equal(surf.points, ref.points)
+    assert np.array_equal(surf.regular_faces, ref.regular_faces)
 
 
 def test_extract_surface_fair_cli(tmp_path, monkeypatch):

@@ -84,6 +84,7 @@ def main():
         imggrid,
         smoothing_scale=args.smoothing_scale,
         iterations=args.smoothing_iterations,
+        inplace=True,  # imggrid is not used afterwards: saves one copy of the labels
         **kwargs,
     )
     print(f"surface: {surf.n_points} points, {surf.n_cells} faces")
