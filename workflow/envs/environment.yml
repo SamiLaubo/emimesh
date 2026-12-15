@@ -28,5 +28,7 @@ dependencies:
       - nbmorph @ git+https://github.com/MariusCausemann/nbmorph
       - caveclient
       - pcg_skel
-      - imagemesh @ git+https://github.com/MariusCausemann/imagemesh
+      # - imagemesh @ git+https://github.com/MariusCausemann/imagemesh
+      # surface_quads native-dtype padding (18 -> ~3 B/voxel); back to upstream once merged
+      - imagemesh @ git+https://github.com/SamiLaubo/imagemesh@surface-quads-native-dtype
       - -e ../..
